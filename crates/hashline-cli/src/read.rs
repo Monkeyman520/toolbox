@@ -72,13 +72,51 @@ pub fn execute_read(engine: &HashlineEngine, req: &ReadRequest) -> HashlineResul
             let start_idx = resolve_read_offset(engine, &resolved, req.offset.as_deref())?;
             let total_lines = tf.lines.len();
             if start_idx >= total_lines {
-                return Err(HashlineError::new(
-                    ErrorCode::BadShape,
+                let mut notices = Vec::new();
+                if tf.had_utf8_errors {
+                    notices.push(
+                        "Note: file contained invalid UTF-8 bytes shown as U+FFFD; editing will rewrite it as UTF-8."
+                            .to_string(),
+                    );
+                }
+                if !reclaimed.is_empty() {
+                    let names: Vec<String> = reclaimed
+                        .iter()
+                        .map(|p| engine.host.display_path(p))
+                        .collect();
+                    notices.push(format!(
+                        "[W_ANCHOR_RECLAIMED] Anchor quota reclaimed from: {}. Read those files again before editing.",
+                        names.join(", ")
+                    ));
+                }
+                let line_word = if total_lines == 1 { "line" } else { "lines" };
+                let suggestion = if total_lines <= 1 {
+                    "Use offset=1 to read from the start.".to_string()
+                } else {
                     format!(
-                        "Offset {} is past end of file `{display}` ({total_lines} lines).",
-                        start_idx + 1
-                    ),
+                        "Use offset=1 to read from the start or offset={total_lines} for the last line."
+                    )
+                };
+                notices.push(format!(
+                    "[Offset {} is past end of file `{display}` ({total_lines} {line_word}). {suggestion}]",
+                    start_idx + 1
                 ));
+                let display_text = notices.join("\n");
+                let structured = json!({
+                    "kind": "read",
+                    "path": display,
+                    "text": "",
+                    "lines": Vec::<AnchorRow>::new(),
+                    "totalLines": total_lines,
+                    "startLine": start_idx + 1,
+                    "nextOffset": None::<String>,
+                    "truncated": false,
+                    "blockedByLongLine": false,
+                    "hadUtf8DecodeErrors": tf.had_utf8_errors,
+                    "snapshotId": tf.fingerprint.id,
+                    "notices": notices,
+                });
+                return Ok(ToolOutput::ok_text(display_text, structured));
             }
 
             let max_lines = req.limit.unwrap_or(MAX_READ_LINES).min(MAX_READ_LINES);
@@ -256,4 +294,109 @@ fn resolve_read_offset(
         ErrorCode::BadRef,
         format!("Invalid `offset` `{raw}`: expected a 1-based line number or a 5-char anchor."),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn test_engine(ws: &TempDir, state: &TempDir) -> HashlineEngine {
+        HashlineEngine::open(
+            Some(ws.path().to_path_buf()),
+            Some(ws.path().to_path_buf()),
+            true,
+            Some(state.path()),
+            "read-unit",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn past_eof_offset_returns_friendly_non_error_notice() {
+        let ws = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        fs::write(ws.path().join("multi.txt"), "a\nb\nc\n").unwrap();
+        fs::write(ws.path().join("single.txt"), "only\n").unwrap();
+        let eng = test_engine(&ws, &state);
+
+        let multi = execute_read(
+            &eng,
+            &ReadRequest {
+                path: "multi.txt".into(),
+                offset: Some("10".into()),
+                limit: None,
+            },
+        )
+        .unwrap();
+        assert!(!multi.is_error);
+        assert_eq!(multi.structured_content["ok"], true);
+        assert_eq!(multi.structured_content["kind"], "read");
+        assert_eq!(multi.structured_content["totalLines"], 3);
+        assert_eq!(multi.structured_content["startLine"], 10);
+        assert_eq!(multi.structured_content["truncated"], false);
+        assert!(multi.structured_content["nextOffset"].is_null());
+        assert_eq!(
+            multi.structured_content["lines"].as_array().unwrap().len(),
+            0
+        );
+        let ContentBlock::Text { text } = &multi.content[0] else {
+            panic!("expected text block");
+        };
+        assert!(text.contains("3 lines"));
+        assert!(text.contains("offset=1"));
+        assert!(text.contains("offset=3"));
+
+        let single = execute_read(
+            &eng,
+            &ReadRequest {
+                path: "single.txt".into(),
+                offset: Some("2".into()),
+                limit: None,
+            },
+        )
+        .unwrap();
+        assert!(!single.is_error);
+        let ContentBlock::Text { text: stext } = &single.content[0] else {
+            panic!("expected text block");
+        };
+        assert!(stext.contains("1 line)"));
+        assert!(stext.contains("offset=1"));
+        assert!(!stext.contains("for the last line"));
+
+        // Invalid offsets remain strict errors.
+        let zero_err = execute_read(
+            &eng,
+            &ReadRequest {
+                path: "multi.txt".into(),
+                offset: Some("0".into()),
+                limit: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(zero_err.code, ErrorCode::BadShape);
+
+        let bad_ref = execute_read(
+            &eng,
+            &ReadRequest {
+                path: "multi.txt".into(),
+                offset: Some("not-an-anchor".into()),
+                limit: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(bad_ref.code, ErrorCode::BadRef);
+
+        let stale = execute_read(
+            &eng,
+            &ReadRequest {
+                path: "multi.txt".into(),
+                offset: Some("zzzzz".into()),
+                limit: None,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(stale.code, ErrorCode::StaleAnchor);
+    }
 }
