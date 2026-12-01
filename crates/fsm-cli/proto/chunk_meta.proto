@@ -1,0 +1,14 @@
+syntax = "proto3";
+package toolbox.fsm;
+
+message ChunkHeader {
+  string original_filename = 1; // 原始文件名
+  uint64 original_size     = 2; // 原始文件总大小
+  bytes  original_sha256   = 3; // 整文件 SHA-256（固定 32 字节；未计算时为空）
+  uint64 chunk_size        = 4; // 标准分片 Payload 大小
+  uint32 total_chunks      = 5; // 总分片数
+  uint32 index             = 6; // 当前分片编号（1-based）
+  uint64 offset            = 7; // 当前分片在原文件中的字节偏移
+  uint64 payload_size      = 8; // 当前分片实际 Payload 长度
+  bytes  payload_sha256    = 9; // 当前分片 Payload 的 SHA-256（固定 32 字节）
+}

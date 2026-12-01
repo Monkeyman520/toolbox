@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "codemode": {
+      "command": "codemode",
+      "args": ["mcp"],
+      "tools": {
+        "codemode": {
+          "eager": true
+        }
+      }
+    }
+  }
+}

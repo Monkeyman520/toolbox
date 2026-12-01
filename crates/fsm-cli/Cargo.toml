@@ -1,0 +1,36 @@
+[package]
+name = "fsm-cli"
+description = "High-throughput large file split, verify, and fault-tolerant merge CLI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lib]
+name = "fsm_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fsm-cli"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+crc32fast.workspace = true
+hex.workspace = true
+indicatif.workspace = true
+prost.workspace = true
+rayon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[build-dependencies]
+prost-build.workspace = true
+protoc-bin-vendored.workspace = true

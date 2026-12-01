@@ -1,0 +1,11 @@
+{
+  "name": "codemode",
+  "displayName": "Pi CodeMode",
+  "description": "Isolated QuickJS TypeScript/JavaScript CodeMode runtime exposing Pi's minimalist local tool primitives (read, write, edit, bash) through a single eager MCP tool.",
+  "version": "0.1.0",
+  "suggestedPrompts": [
+    "Use codemode to inspect all source files in parallel and summarize the architecture without flooding context",
+    "Batch-replace a deprecated identifier across matching files in one codemode script and run tests",
+    "Switch to the strict codemode agent to complete this refactoring purely through TypeScript scripts"
+  ]
+}
