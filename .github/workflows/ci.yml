@@ -36,8 +36,12 @@ jobs:
         run: cargo test --workspace
       - name: Run Unix smoke tests
         if: runner.os != 'Windows'
-        run: bash ./scripts/smoke-test.sh
+        run: |
+          bash ./scripts/smoke-test.sh
+          bash ./scripts/smoke-hashline.sh
       - name: Run Windows smoke tests
         if: runner.os == 'Windows'
         shell: pwsh
-        run: ./scripts/smoke-test.ps1
+        run: |
+          ./scripts/smoke-test.ps1
+          ./scripts/smoke-hashline.ps1

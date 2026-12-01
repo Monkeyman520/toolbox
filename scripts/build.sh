@@ -29,7 +29,7 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     -h|--help)
-      echo "Usage: $0 [--package <fsm-cli|codemode-cli|all>] [--target <target-triple>] [--out-dir <dir>]"
+      echo "Usage: $0 [--package <fsm-cli|codemode-cli|hashline-cli|all>] [--target <target-triple>] [--out-dir <dir>]"
       echo "Supported release matrix:"
       echo "  x86_64-unknown-linux-musl"
       echo "  aarch64-unknown-linux-musl"
@@ -105,12 +105,16 @@ case "$PACKAGE" in
   codemode-cli)
     build_and_package "codemode-cli" "codemode"
     ;;
+  hashline-cli)
+    build_and_package "hashline-cli" "hashline"
+    ;;
   all)
     build_and_package "fsm-cli" "fsm-cli"
     build_and_package "codemode-cli" "codemode"
+    build_and_package "hashline-cli" "hashline"
     ;;
   *)
-    echo "Unknown package: ${PACKAGE} (expected fsm-cli, codemode-cli, or all)" >&2
+    echo "Unknown package: ${PACKAGE} (expected fsm-cli, codemode-cli, hashline-cli, or all)" >&2
     exit 1
     ;;
 esac

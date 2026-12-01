@@ -1,7 +1,7 @@
 param(
     [string]$Target = "",
     [string]$OutDir = "dist",
-    [ValidateSet("fsm-cli", "codemode-cli", "all")]
+    [ValidateSet("fsm-cli", "codemode-cli", "hashline-cli", "all")]
     [string]$Package = "fsm-cli"
 )
 
@@ -91,7 +91,8 @@ try {
     $Packages = switch ($Package) {
         "fsm-cli"      { @(@{ Crate = "fsm-cli"; Bin = "fsm-cli" }) }
         "codemode-cli" { @(@{ Crate = "codemode-cli"; Bin = "codemode" }) }
-        "all"          { @(@{ Crate = "fsm-cli"; Bin = "fsm-cli" }, @{ Crate = "codemode-cli"; Bin = "codemode" }) }
+        "hashline-cli" { @(@{ Crate = "hashline-cli"; Bin = "hashline" }) }
+        "all"          { @(@{ Crate = "fsm-cli"; Bin = "fsm-cli" }, @{ Crate = "codemode-cli"; Bin = "codemode" }, @{ Crate = "hashline-cli"; Bin = "hashline" }) }
     }
 
     foreach ($Item in $Packages) {
