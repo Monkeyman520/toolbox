@@ -1,0 +1,195 @@
+use std::fs;
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+use serde_json::Value;
+use tempfile::TempDir;
+
+#[test]
+fn scenario_4_antigravity_plugin_hooks_and_multihost_install_uninstall() {
+    let bin = env!("CARGO_BIN_EXE_hashline");
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Antigravity plugin install (strict hook) + config.json untouched invariant
+    let mock_cfg_json = tmp.path().join("config.json");
+    let orig_cfg_json = r#"{"plugins":{"codemode":{"enabled":true}}}"#;
+    fs::write(&mock_cfg_json, orig_cfg_json).unwrap();
+    let agy_plugin_dir = tmp.path().join("plugins").join("hashline");
+
+    let status = Command::new(bin)
+        .args([
+            "install",
+            "--host",
+            "antigravity",
+            "--target-dir",
+            agy_plugin_dir.to_str().unwrap(),
+            "--strict-hook",
+        ])
+        .status()
+        .expect("run install antigravity");
+    assert!(status.success());
+
+    assert!(agy_plugin_dir.join("plugin.json").exists());
+    assert!(agy_plugin_dir.join("hooks.json").exists());
+    assert!(agy_plugin_dir.join("mcp_config.json").exists());
+    assert!(agy_plugin_dir.join("agents").join("hashline.md").exists());
+    assert!(
+        agy_plugin_dir
+            .join("skills")
+            .join("hashline")
+            .join("SKILL.md")
+            .exists()
+    );
+    assert!(agy_plugin_dir.join("rules").join("AGENTS.md").exists());
+
+    let mcp_cfg: Value =
+        serde_json::from_str(&fs::read_to_string(agy_plugin_dir.join("mcp_config.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        mcp_cfg["mcpServers"]["hashline"]["tools"]["read"]["eager"],
+        true
+    );
+
+    let hooks_cfg: Value =
+        serde_json::from_str(&fs::read_to_string(agy_plugin_dir.join("hooks.json")).unwrap())
+            .unwrap();
+    assert_eq!(hooks_cfg["hashline-strict-guard"]["enabled"], true);
+    assert_eq!(fs::read_to_string(&mock_cfg_json).unwrap(), orig_cfg_json);
+
+    // 2. Subprocess PreToolUse hook verification
+    let run_hook = |payload: &str| -> Value {
+        let mut child = Command::new(bin)
+            .args(["hook", "pre-tool-use"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn hook");
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+
+    let denied = run_hook(r#"{"toolCall":{"id":"1","name":"edit_file","args":{}}}"#);
+    assert_eq!(denied["decision"], "deny");
+    let allowed = run_hook(r#"{"toolCall":{"id":"2","name":"mcp_hashline_replace","args":{}}}"#);
+    assert_eq!(allowed["decision"], "allow");
+    let allowed_ctrl = run_hook(r#"{"toolCall":{"id":"3","name":"ask_question","args":{}}}"#);
+    assert_eq!(allowed_ctrl["decision"], "allow");
+
+    // 3. Multi-host install & uninstall preserving unrelated entries/comments
+    let codex_cfg = tmp.path().join("codex.toml");
+    fs::write(
+        &codex_cfg,
+        "# user comment\n[mcp_servers.keep]\ncommand = \"keep\"\n",
+    )
+    .unwrap();
+    assert!(
+        Command::new(bin)
+            .args([
+                "install",
+                "--host",
+                "codex",
+                "--config-path",
+                codex_cfg.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let codex_after = fs::read_to_string(&codex_cfg).unwrap();
+    assert!(codex_after.contains("# user comment"));
+    assert!(codex_after.contains("[mcp_servers.keep]"));
+    assert!(codex_after.contains("[mcp_servers.hashline]"));
+    assert!(
+        Command::new(bin)
+            .args([
+                "uninstall",
+                "--host",
+                "codex",
+                "--config-path",
+                codex_cfg.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let codex_clean = fs::read_to_string(&codex_cfg).unwrap();
+    assert!(codex_clean.contains("# user comment"));
+    assert!(codex_clean.contains("[mcp_servers.keep]"));
+    assert!(!codex_clean.contains("hashline"));
+
+    for (host, key) in [
+        ("claude-code", "mcpServers"),
+        ("cursor", "mcpServers"),
+        ("gemini-cli", "mcpServers"),
+        ("opencode", "mcp"),
+    ] {
+        let p = tmp.path().join(format!("{host}.json"));
+        fs::write(&p, format!(r#"{{"{key}":{{"other":{{"command":"x"}}}}}}"#)).unwrap();
+        assert!(
+            Command::new(bin)
+                .args([
+                    "install",
+                    "--host",
+                    host,
+                    "--config-path",
+                    p.to_str().unwrap()
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let v: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        assert!(v[key]["other"].is_object());
+        assert!(v[key]["hashline"].is_object());
+
+        assert!(
+            Command::new(bin)
+                .args([
+                    "uninstall",
+                    "--host",
+                    host,
+                    "--config-path",
+                    p.to_str().unwrap()
+                ])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let v2: Value = serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+        assert!(v2[key]["other"].is_object());
+        assert!(v2[key].get("hashline").is_none());
+    }
+
+    // 4. print-config outputs valid generic JSON
+    let pc = Command::new(bin)
+        .args(["print-config", "--host", "generic"])
+        .output()
+        .unwrap();
+    assert!(pc.status.success());
+    let pc_json: Value = serde_json::from_slice(&pc.stdout).unwrap();
+    assert_eq!(pc_json["mcpServers"]["hashline"]["args"][0], "mcp");
+
+    // 5. Antigravity uninstall removes plugin dir cleanly
+    assert!(
+        Command::new(bin)
+            .args([
+                "uninstall",
+                "--host",
+                "antigravity",
+                "--target-dir",
+                agy_plugin_dir.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(!agy_plugin_dir.exists());
+    assert_eq!(fs::read_to_string(&mock_cfg_json).unwrap(), orig_cfg_json);
+}
