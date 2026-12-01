@@ -316,3 +316,179 @@ fn scenario_3_grep_and_outline_directly_editable_without_read() {
             .starts_with("pub struct CoreEngine {")
     );
 }
+
+#[test]
+fn scenario_4_p0_batch_coalescing_alias_recovery_fidelity_and_read_eof() {
+    let ws = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let batch_file = ws.path().join("batch.rs");
+    let fid_file = ws.path().join("fid.rs");
+    let one_line = ws.path().join("one.txt");
+    fs::write(&batch_file, "use std::io;\nfn a() {}\nfn b() {}\n").unwrap();
+    fs::write(
+        &fid_file,
+        "const a = \"hello\u{3000}world\";\nconst b = x \u{2212} y;\nconst c = 1;  \n",
+    )
+    .unwrap();
+    fs::write(&one_line, "single\n").unwrap();
+
+    let mut mcp = McpClient::spawn(ws.path(), state.path());
+
+    // 1. P0-1: Multiple same-anchor, same-direction inserts + copy in one batch + single undo.
+    let rb = mcp.call_tool("read", json!({ "path": "batch.rs" }));
+    let bl = rb["result"]["structuredContent"]["lines"]
+        .as_array()
+        .unwrap();
+    let b0 = bl[0]["anchor"].as_str().unwrap().to_string();
+    let b1 = bl[1]["anchor"].as_str().unwrap().to_string();
+
+    let coalesced = mcp.call_tool(
+        "batch",
+        json!({
+            "operations": [
+                { "op": "insert", "anchor": b0, "direction": "after", "text": "use std::fs;" },
+                { "op": "insert", "anchor": b0, "direction": "after", "text": "use std::path::Path;" },
+                { "op": "copy", "source_from": b1, "source_to": b1, "anchor": b0, "direction": "after" }
+            ]
+        }),
+    );
+    assert_eq!(coalesced["result"]["isError"], false);
+    assert_eq!(
+        fs::read_to_string(&batch_file).unwrap(),
+        "use std::io;\nuse std::fs;\nuse std::path::Path;\nfn a() {}\nfn a() {}\nfn b() {}\n"
+    );
+    let undone = mcp.call_tool("undo_last_change", json!({ "path": "batch.rs" }));
+    assert_eq!(undone["result"]["isError"], false);
+    assert_eq!(
+        fs::read_to_string(&batch_file).unwrap(),
+        "use std::io;\nfn a() {}\nfn b() {}\n"
+    );
+
+    // 2. P0-2: Aliased batch replace + replace_match with [W_BAD_SHAPE], and misdirected replace error.
+    let rb2 = mcp.call_tool("read", json!({ "path": "batch.rs" }));
+    let bl2 = rb2["result"]["structuredContent"]["lines"]
+        .as_array()
+        .unwrap();
+    let b0 = bl2[0]["anchor"].as_str().unwrap().to_string();
+    let b1 = bl2[1]["anchor"].as_str().unwrap().to_string();
+    let b2 = bl2[2]["anchor"].as_str().unwrap().to_string();
+
+    let aliased_batch = mcp.call_tool(
+        "batch",
+        json!({
+            "operations": [
+                { "op": "replace", "replace_from": b0, "replace_to": b0, "text": "use std::fmt;" },
+                { "op": "replace_match", "remove_from": b1, "remove_to": b1, "match": "a", "replacement": "alpha" }
+            ]
+        }),
+    );
+    assert_eq!(aliased_batch["result"]["isError"], false);
+    assert!(
+        aliased_batch["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("[W_BAD_SHAPE]")
+    );
+    assert_eq!(
+        fs::read_to_string(&batch_file).unwrap(),
+        "use std::fmt;\nfn alpha() {}\nfn b() {}\n"
+    );
+
+    let misdirected_batch = mcp.call_tool(
+        "batch",
+        json!({
+            "operations": [
+                { "op": "replace", "remove_from": b2, "remove_to": b2, "old_string": "b", "new_string": "beta" }
+            ]
+        }),
+    );
+    assert_eq!(misdirected_batch["result"]["isError"], true);
+    assert_eq!(
+        misdirected_batch["result"]["structuredContent"]["error"]["code"],
+        "E_BAD_SHAPE"
+    );
+    assert!(
+        misdirected_batch["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("replace_match")
+    );
+
+    // 3. P0-3: Fidelity checks — shifted block & intentional fix emit no noise; collateral swap warns.
+    let rf = mcp.call_tool("read", json!({ "path": "fid.rs" }));
+    let fl = rf["result"]["structuredContent"]["lines"]
+        .as_array()
+        .unwrap();
+    let f0 = fl[0]["anchor"].as_str().unwrap().to_string();
+    let f2 = fl[2]["anchor"].as_str().unwrap().to_string();
+
+    let shifted = mcp.call_tool(
+        "replace",
+        json!({
+            "remove_from": f0,
+            "remove_to": f2,
+            "text": "// header\nlet s = \"ok\\n\";\nconst a = \"hello\u{3000}world\";\nconst b = x - y;\nconst c = 1;"
+        }),
+    );
+    assert_eq!(shifted["result"]["isError"], false);
+    let sh_hints = shifted["result"]["structuredContent"]["hints"]
+        .as_array()
+        .unwrap();
+    assert!(
+        sh_hints.is_empty(),
+        "expected zero false hints on shifted lines + intentional fixes + quoted \\n, got {sh_hints:?}"
+    );
+
+    // Now make a collateral Unicode swap alongside another edit on the fullwidth-space line.
+    let rf2 = mcp.call_tool("read", json!({ "path": "fid.rs" }));
+    let fl2 = rf2["result"]["structuredContent"]["lines"]
+        .as_array()
+        .unwrap();
+    let fa_anchor = fl2[2]["anchor"].as_str().unwrap().to_string();
+    let collateral = mcp.call_tool(
+        "replace",
+        json!({
+            "remove_from": fa_anchor,
+            "remove_to": fa_anchor,
+            "text": "const a_renamed = \"hello world\";"
+        }),
+    );
+    assert_eq!(collateral["result"]["isError"], false);
+    let col_hints = collateral["result"]["structuredContent"]["hints"]
+        .as_array()
+        .unwrap();
+    assert!(
+        col_hints
+            .iter()
+            .any(|h| h.as_str().unwrap().starts_with("[H_UNICODE_SWAPPED]")),
+        "expected [H_UNICODE_SWAPPED], got {col_hints:?}"
+    );
+
+    // 4. P0-4: Out-of-range read offset returns friendly non-error notice; offset=0 stays E_BAD_SHAPE.
+    let eof_multi = mcp.call_tool("read", json!({ "path": "batch.rs", "offset": 99 }));
+    assert_eq!(eof_multi["result"]["isError"], false);
+    assert_eq!(eof_multi["result"]["structuredContent"]["ok"], true);
+    assert_eq!(eof_multi["result"]["structuredContent"]["totalLines"], 3);
+    assert_eq!(
+        eof_multi["result"]["structuredContent"]["lines"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+    let eof_text = eof_multi["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(eof_text.contains("offset=1") && eof_text.contains("offset=3"));
+
+    let eof_one = mcp.call_tool("read", json!({ "path": "one.txt", "offset": 2 }));
+    assert_eq!(eof_one["result"]["isError"], false);
+    let eof_one_text = eof_one["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(eof_one_text.contains("offset=1"));
+    assert!(!eof_one_text.contains("for the last line"));
+
+    let zero_off = mcp.call_tool("read", json!({ "path": "batch.rs", "offset": 0 }));
+    assert_eq!(zero_off["result"]["isError"], true);
+    assert_eq!(
+        zero_off["result"]["structuredContent"]["error"]["code"],
+        "E_BAD_SHAPE"
+    );
+}

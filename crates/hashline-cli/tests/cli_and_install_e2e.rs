@@ -193,3 +193,99 @@ fn scenario_4_antigravity_plugin_hooks_and_multihost_install_uninstall() {
     assert!(!agy_plugin_dir.exists());
     assert_eq!(fs::read_to_string(&mock_cfg_json).unwrap(), orig_cfg_json);
 }
+
+#[test]
+fn cli_batch_supports_range_alias_recovery_and_misdirected_replace_guidance() {
+    let bin = env!("CARGO_BIN_EXE_hashline");
+    let ws = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let file = ws.path().join("cli_demo.rs");
+    fs::write(&file, "let x = 1;\nlet y = 2;\n").unwrap();
+
+    let read_out = Command::new(bin)
+        .args([
+            "--cwd",
+            ws.path().to_str().unwrap(),
+            "--state-dir",
+            state.path().to_str().unwrap(),
+            "--session",
+            "cli-p0",
+            "--json",
+            "read",
+            "cli_demo.rs",
+        ])
+        .output()
+        .unwrap();
+    assert!(read_out.status.success());
+    let rv: Value = serde_json::from_slice(&read_out.stdout).unwrap();
+    let lines = rv["lines"].as_array().unwrap();
+    let a0 = lines[0]["anchor"].as_str().unwrap().to_string();
+    let a1 = lines[1]["anchor"].as_str().unwrap().to_string();
+
+    // Bare-array CLI batch with aliased replace_from/replace_to succeeds with [W_BAD_SHAPE].
+    let payload = serde_json::json!([
+        { "op": "replace", "replace_from": a0, "replace_to": a0, "text": "let x = 10;" }
+    ])
+    .to_string();
+    let batch_out = Command::new(bin)
+        .args([
+            "--cwd",
+            ws.path().to_str().unwrap(),
+            "--state-dir",
+            state.path().to_str().unwrap(),
+            "--session",
+            "cli-p0",
+            "--json",
+            "batch",
+            "--input",
+            &payload,
+        ])
+        .output()
+        .unwrap();
+    assert!(batch_out.status.success());
+    let bv: Value = serde_json::from_slice(&batch_out.stdout).unwrap();
+    assert_eq!(bv["ok"], true);
+    assert!(
+        bv["files"][0]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("[W_BAD_SHAPE]"))
+    );
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        "let x = 10;\nlet y = 2;\n"
+    );
+
+    // Misdirected replace op in CLI batch fails with E_BAD_SHAPE pointing to replace_match.
+    let bad_payload = serde_json::json!({
+        "operations": [
+            { "op": "replace", "remove_from": a1, "remove_to": a1, "match": "y", "replacement": "z" }
+        ]
+    })
+    .to_string();
+    let bad_out = Command::new(bin)
+        .args([
+            "--cwd",
+            ws.path().to_str().unwrap(),
+            "--state-dir",
+            state.path().to_str().unwrap(),
+            "--session",
+            "cli-p0",
+            "--json",
+            "batch",
+            "--input",
+            &bad_payload,
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_out.status.success());
+    let err_v: Value = serde_json::from_slice(&bad_out.stdout).unwrap();
+    assert_eq!(err_v["error"]["code"], "E_BAD_SHAPE");
+    assert!(
+        err_v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("replace_match")
+    );
+}
