@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/fsm-cli", "crates/codemode-cli"]
+members = ["crates/fsm-cli", "crates/codemode-cli", "crates/hashline-cli"]
 resolver = "3"
 
 [workspace.package]

@@ -1,0 +1,47 @@
+[package]
+name = "hashline-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "Hash-anchored agent file reading, searching, outlining, and editing CLI, MCP server, and Antigravity/multi-host plugin"
+
+[lib]
+name = "hashline_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hashline"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+clap.workspace = true
+flate2 = "1"
+globset = "0.4"
+grep-matcher = "0.1"
+grep-regex = "0.1"
+grep-searcher = "0.1"
+ignore = "0.4"
+regex = "1"
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde.workspace = true
+serde_json.workspace = true
+similar = "2"
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+toml_edit = "0.22"
+tree-sitter = "0.24"
+tree-sitter-c = "0.23"
+tree-sitter-cpp = "0.23"
+tree-sitter-go = "0.23"
+tree-sitter-java = "0.23"
+tree-sitter-javascript = "0.23"
+tree-sitter-php = "0.23"
+tree-sitter-python = "0.23"
+tree-sitter-rust = "0.23"
+tree-sitter-typescript = "0.23"
+unicode-ident = "1"
+xxhash-rust = { version = "0.8", features = ["xxh32"] }

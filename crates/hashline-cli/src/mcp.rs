@@ -1,0 +1,713 @@
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+use crate::HashlineEngine;
+use crate::batch::{BatchOp, BatchRequest, execute_batch};
+use crate::copy_move::{CopyMoveRequest, execute_copy, execute_move};
+use crate::edit::{InsertRequest, ReplaceRequest, execute_insert, execute_replace};
+use crate::error::{ContentBlock, ErrorCode, HashlineError, ToolOutput};
+use crate::grep::{GrepRequest, execute_grep};
+use crate::outline::{OutlineRequest, execute_outline};
+use crate::read::{ReadRequest, execute_read};
+use crate::replace_match::{ReplaceMatchRequest, execute_replace_match};
+use crate::undo::{UndoRequest, execute_undo};
+use crate::write::{WriteRequest, execute_write};
+
+const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
+
+pub struct McpServer {
+    pub engine: HashlineEngine,
+    pub log_file: Option<PathBuf>,
+}
+
+#[derive(Debug, Deserialize)]
+struct JsonRpcRequest {
+    #[allow(dead_code)]
+    jsonrpc: Option<String>,
+    id: Option<Value>,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonRpcResponse {
+    jsonrpc: &'static str,
+    id: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<JsonRpcError>,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonRpcError {
+    code: i64,
+    message: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ToolCallParams {
+    name: String,
+    #[serde(default)]
+    arguments: Value,
+}
+
+pub async fn run_stdio(engine: HashlineEngine, log_file: Option<PathBuf>) -> anyhow::Result<()> {
+    let server = McpServer { engine, log_file };
+    log_diag(&server, "hashline mcp stdio server starting");
+
+    let stdin = tokio::io::stdin();
+    let mut stdout = tokio::io::stdout();
+    let mut reader = BufReader::new(stdin);
+    let mut line = String::new();
+
+    loop {
+        line.clear();
+        let bytes = reader.read_line(&mut line).await?;
+        if bytes == 0 {
+            log_diag(&server, "stdin closed; shutting down cleanly");
+            break;
+        }
+        let trimmed = line.trim().trim_start_matches('\u{FEFF}');
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if let Some(response) = handle_raw_message(&server, trimmed) {
+            let encoded = serde_json::to_string(&response)?;
+            stdout.write_all(encoded.as_bytes()).await?;
+            stdout.write_all(b"\n").await?;
+            stdout.flush().await?;
+        }
+    }
+
+    Ok(())
+}
+
+pub fn handle_raw_message(server: &McpServer, raw: &str) -> Option<Value> {
+    let req: JsonRpcRequest = match serde_json::from_str(raw) {
+        Ok(r) => r,
+        Err(err) => {
+            log_diag(server, &format!("malformed JSON-RPC request: {err}"));
+            return Some(error_response(
+                Value::Null,
+                -32700,
+                format!("Parse error: {err}"),
+            ));
+        }
+    };
+
+    // JSON-RPC notifications omit `id` and must not receive a response.
+    let id = req.id?;
+
+    let resp = match req.method.as_str() {
+        "initialize" => handle_initialize(id, &req.params),
+        "ping" => ok_response(id, json!({})),
+        "tools/list" => handle_tools_list(server, id),
+        "tools/call" => handle_tools_call(server, id, req.params),
+        other => error_response(id, -32601, format!("Method not found: {other}")),
+    };
+
+    Some(resp)
+}
+
+fn handle_initialize(id: Value, params: &Value) -> Value {
+    let protocol_version = params
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .unwrap_or(DEFAULT_PROTOCOL_VERSION);
+
+    ok_response(
+        id,
+        json!({
+            "protocolVersion": protocol_version,
+            "capabilities": {
+                "tools": {
+                    "listChanged": false
+                }
+            },
+            "serverInfo": {
+                "name": "hashline",
+                "version": env!("CARGO_PKG_VERSION")
+            },
+            "instructions": "Hash-anchored file inspection and editing server (`pi-hashline-edit-pro` v7.2.1 parity). Every line returned by `read`, `outline`, `grep`, `write`, and post-edit diffs carries a unique 5-character lowercase anchor (`anchor│content`). Address edits by anchor—never by line number—and use `batch` for atomic multi-hunk updates."
+        }),
+    )
+}
+
+fn handle_tools_list(server: &McpServer, id: Value) -> Value {
+    let cfg = server
+        .engine
+        .config
+        .lock()
+        .map(|c| c.clone())
+        .unwrap_or_default();
+
+    let mut tools = Vec::new();
+    let req_path = |base: &[&'static str]| -> Vec<&'static str> {
+        let mut v = base.to_vec();
+        if cfg.require_path {
+            v.push("path");
+        }
+        v
+    };
+
+    tools.push(json!({
+        "name": "read",
+        "description": "Read a text file with 5-character lowercase anchors (`anchor│content`) or return a supported image attachment. `offset` accepts a 1-based line number or a served anchor.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": { "type": "string", "description": "File path (relative or absolute)." },
+                "offset": { "oneOf": [{ "type": "integer", "minimum": 1 }, { "type": "string" }], "description": "1-based line number or served 5-char anchor to start from." },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 2000, "description": "Maximum number of lines to return." }
+            },
+            "required": ["path"],
+            "additionalProperties": false
+        }
+    }));
+
+    if cfg.outline_enabled {
+        tools.push(json!({
+            "name": "outline",
+            "description": "Return a tree-sitter structural outline of a file, directory, or glob with directly editable declaration anchors (`anchor│content`) and `[limit N]` spans.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "File, directory, or glob (e.g. `src/**/*.ts`)." },
+                    "depth": { "type": "integer", "minimum": 0, "maximum": 10, "description": "Nesting depth (default 2)." }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        }));
+    }
+
+    tools.push(json!({
+        "name": "replace",
+        "description": "Replace an inclusive range of lines addressed by 5-char anchors (`remove_from`..`remove_to`). Pass `text: \"\"` to delete. Returns post-edit diff with fresh live anchors.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "remove_from": { "type": "string", "description": "5-char anchor of FIRST line to remove (inclusive)." },
+                "remove_to": { "type": "string", "description": "5-char anchor of LAST line to remove (inclusive)." },
+                "text": { "type": "string", "description": "Exact replacement text (`\"\"` deletes the range)." },
+                "path": { "type": "string", "description": "Optional path assertion verified against anchor ownership." }
+            },
+            "required": req_path(&["remove_from", "remove_to", "text"]),
+            "additionalProperties": false
+        }
+    }));
+
+    if cfg.replace_match_enabled {
+        tools.push(json!({
+            "name": "replace_match",
+            "description": "Replace every isolated occurrence of single-line `match` within an anchor-bounded range (`replace_from`..`replace_to`). Rejects matches embedded inside larger identifiers unless `allowEmbeddedMatch: true`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "replace_from": { "type": "string", "description": "5-char anchor of first line in range." },
+                    "replace_to": { "type": "string", "description": "5-char anchor of last line in range." },
+                    "match": { "type": "string", "description": "Exact single-line substring to find." },
+                    "replacement": { "type": "string", "description": "Replacement text (may span lines)." },
+                    "allowEmbeddedMatch": { "type": "boolean", "description": "Allow replacing inside larger identifiers (default false)." },
+                    "path": { "type": "string", "description": "Optional path assertion." }
+                },
+                "required": req_path(&["replace_from", "replace_to", "match", "replacement"]),
+                "additionalProperties": false
+            }
+        }));
+    }
+
+    tools.push(json!({
+        "name": "insert",
+        "description": "Insert lines `before` or `after` an existing anchor line without removing or modifying the anchor line. Returns post-edit diff with fresh anchors.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "anchor": { "type": "string", "description": "5-char anchor of reference line." },
+                "direction": { "type": "string", "enum": ["before", "after"], "description": "Insert above (`before`) or below (`after`) anchor." },
+                "text": { "type": "string", "description": "Exact text to insert (`\"\"` inserts one blank line)." },
+                "path": { "type": "string", "description": "Optional path assertion." }
+            },
+            "required": req_path(&["anchor", "direction", "text"]),
+            "additionalProperties": false
+        }
+    }));
+
+    if cfg.copy_move_enabled {
+        tools.push(json!({
+            "name": "copy",
+            "description": "Duplicate an anchor-bounded line range (`source_from`..`source_to`) before or after `anchor` in the same or another file.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source_from": { "type": "string" },
+                    "source_to": { "type": "string" },
+                    "anchor": { "type": "string" },
+                    "direction": { "type": "string", "enum": ["before", "after"] },
+                    "path": { "type": "string" }
+                },
+                "required": req_path(&["source_from", "source_to", "anchor", "direction"]),
+                "additionalProperties": false
+            }
+        }));
+        tools.push(json!({
+            "name": "move",
+            "description": "Relocate an anchor-bounded line range (`source_from`..`source_to`) before or after `anchor` in the same or another file.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source_from": { "type": "string" },
+                    "source_to": { "type": "string" },
+                    "anchor": { "type": "string" },
+                    "direction": { "type": "string", "enum": ["before", "after"] },
+                    "path": { "type": "string" }
+                },
+                "required": req_path(&["source_from", "source_to", "anchor", "direction"]),
+                "additionalProperties": false
+            }
+        }));
+    }
+
+    if cfg.anchor_grep_enabled {
+        tools.push(json!({
+            "name": "grep",
+            "description": "In-process ripgrep search returning anchored hits (`lineNumber:│ anchor│content`) and context rows directly editable without a separate `read`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string", "description": "Rust regex pattern (or literal when `literal: true`)." },
+                    "path": { "type": "string", "description": "File or directory to search (default cwd)." },
+                    "glob": { "type": "string", "description": "Optional glob filter (e.g. `*.rs`, `**/*.ts`)." },
+                    "ignoreCase": { "type": "boolean" },
+                    "literal": { "type": "boolean" },
+                    "context": { "type": "integer", "minimum": 0 },
+                    "limit": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["pattern"],
+                "additionalProperties": false
+            }
+        }));
+    }
+
+    tools.push(json!({
+        "name": "write",
+        "description": "Create or overwrite a text file atomically with `[E_WRITE_HASH_ECHO]` protection (refuses copied `anchor│` prefixes) and automatic post-write anchor rows.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" },
+                "content": { "type": "string" }
+            },
+            "required": ["path", "content"],
+            "additionalProperties": false
+        }
+    }));
+
+    tools.push(json!({
+        "name": "batch",
+        "description": "Validate and atomically apply multiple disjoint anchored operations (`replace`, `replace_match`, `insert`, `copy`, `move`) against pre-batch state with one combined diff and one undo entry per file.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "operations": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "op": { "type": "string", "enum": ["replace", "replace_match", "insert", "copy", "move"] }
+                        },
+                        "required": ["op"]
+                    }
+                }
+            },
+            "required": ["operations"],
+            "additionalProperties": false
+        }
+    }));
+
+    tools.push(json!({
+        "name": "undo_last_change",
+        "description": "Revert the most recent anchored edit (`replace`, `replace_match`, `insert`, `copy`, `move`, or `batch`) on `path`, restoring exact pre-edit bytes, BOM, line endings, and previous anchors. Persists across restarts.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" }
+            },
+            "required": ["path"],
+            "additionalProperties": false
+        }
+    }));
+
+    ok_response(id, json!({ "tools": tools }))
+}
+
+fn handle_tools_call(server: &McpServer, id: Value, params: Value) -> Value {
+    let parsed: ToolCallParams = match serde_json::from_value(params) {
+        Ok(p) => p,
+        Err(err) => {
+            return error_response(id, -32602, format!("Invalid tools/call params: {err}"));
+        }
+    };
+
+    let args = parsed.arguments;
+    let res = match parsed.name.as_str() {
+        "read" => parse_read_args(&args).and_then(|r| execute_read(&server.engine, &r)),
+        "outline" => parse_outline_args(&args).and_then(|r| execute_outline(&server.engine, &r)),
+        "replace" => parse_replace_args(&args).and_then(|r| execute_replace(&server.engine, &r)),
+        "replace_match" => {
+            parse_replace_match_args(&args).and_then(|r| execute_replace_match(&server.engine, &r))
+        }
+        "insert" => parse_insert_args(&args).and_then(|r| execute_insert(&server.engine, &r)),
+        "copy" => parse_copy_move_args(&args).and_then(|r| execute_copy(&server.engine, &r)),
+        "move" => parse_copy_move_args(&args).and_then(|r| execute_move(&server.engine, &r)),
+        "grep" => parse_grep_args(&args).and_then(|r| execute_grep(&server.engine, &r)),
+        "write" => parse_write_args(&args).and_then(|r| execute_write(&server.engine, &r)),
+        "batch" => parse_batch_args(&args).and_then(|r| execute_batch(&server.engine, &r)),
+        "undo_last_change" => parse_undo_args(&args).and_then(|r| execute_undo(&server.engine, &r)),
+        other => {
+            return error_response(id, -32602, format!("Unknown tool: {other}"));
+        }
+    };
+
+    let output = match res {
+        Ok(o) => o,
+        Err(err) => {
+            log_diag(server, &format!("tool `{}` error: {err}", parsed.name));
+            ToolOutput::from_error(&err)
+        }
+    };
+
+    let content: Vec<Value> = output
+        .content
+        .into_iter()
+        .map(|b| match b {
+            ContentBlock::Text { text } => json!({ "type": "text", "text": text }),
+            ContentBlock::Image { data, mime_type } => json!({
+                "type": "image",
+                "data": data,
+                "mimeType": mime_type
+            }),
+        })
+        .collect();
+
+    ok_response(
+        id,
+        json!({
+            "content": content,
+            "structuredContent": output.structured_content,
+            "isError": output.is_error
+        }),
+    )
+}
+
+fn req_str(args: &Value, key: &str) -> Result<String, HashlineError> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(String::from)
+        .ok_or_else(|| {
+            HashlineError::new(
+                ErrorCode::BadShape,
+                format!("Missing or non-string required field `{key}`."),
+            )
+        })
+}
+
+fn opt_str(args: &Value, key: &str) -> Option<String> {
+    args.get(key).and_then(Value::as_str).map(String::from)
+}
+
+fn parse_read_args(args: &Value) -> Result<ReadRequest, HashlineError> {
+    let path = req_str(args, "path")?;
+    let offset = match args.get("offset") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        Some(_) => {
+            return Err(HashlineError::new(
+                ErrorCode::BadShape,
+                "`offset` must be a 1-based integer or 5-char anchor string.",
+            ));
+        }
+    };
+    let limit = args
+        .get("limit")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize);
+    Ok(ReadRequest {
+        path,
+        offset,
+        limit,
+    })
+}
+
+fn parse_outline_args(args: &Value) -> Result<OutlineRequest, HashlineError> {
+    let path = req_str(args, "path")?;
+    let depth = args
+        .get("depth")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .unwrap_or(2);
+    Ok(OutlineRequest { path, depth })
+}
+
+fn parse_replace_args(args: &Value) -> Result<ReplaceRequest, HashlineError> {
+    let text = match args.get("text") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => {
+            return Err(HashlineError::new(
+                ErrorCode::BadShape,
+                "Missing or invalid `text` field (expected string).",
+            ));
+        }
+    };
+    Ok(ReplaceRequest {
+        remove_from: req_str(args, "remove_from")?,
+        remove_to: req_str(args, "remove_to")?,
+        text,
+        path: opt_str(args, "path"),
+    })
+}
+
+fn parse_replace_match_args(args: &Value) -> Result<ReplaceMatchRequest, HashlineError> {
+    Ok(ReplaceMatchRequest {
+        replace_from: req_str(args, "replace_from")?,
+        replace_to: req_str(args, "replace_to")?,
+        needle: req_str(args, "match")?,
+        replacement: req_str(args, "replacement")?,
+        allow_embedded_match: args
+            .get("allowEmbeddedMatch")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        path: opt_str(args, "path"),
+    })
+}
+
+fn parse_insert_args(args: &Value) -> Result<InsertRequest, HashlineError> {
+    let text = match args.get("text") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => {
+            return Err(HashlineError::new(
+                ErrorCode::BadShape,
+                "Missing or invalid `text` field (expected string).",
+            ));
+        }
+    };
+    Ok(InsertRequest {
+        anchor: req_str(args, "anchor")?,
+        direction: req_str(args, "direction")?,
+        text,
+        path: opt_str(args, "path"),
+    })
+}
+
+fn parse_copy_move_args(args: &Value) -> Result<CopyMoveRequest, HashlineError> {
+    Ok(CopyMoveRequest {
+        source_from: req_str(args, "source_from")?,
+        source_to: req_str(args, "source_to")?,
+        anchor: req_str(args, "anchor")?,
+        direction: req_str(args, "direction")?,
+        path: opt_str(args, "path"),
+    })
+}
+
+fn parse_grep_args(args: &Value) -> Result<GrepRequest, HashlineError> {
+    Ok(GrepRequest {
+        pattern: req_str(args, "pattern")?,
+        path: opt_str(args, "path"),
+        glob: opt_str(args, "glob"),
+        ignore_case: args
+            .get("ignoreCase")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        literal: args
+            .get("literal")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        context: args
+            .get("context")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(0),
+        limit: args
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(100),
+        timeout_ms: None,
+    })
+}
+
+fn parse_write_args(args: &Value) -> Result<WriteRequest, HashlineError> {
+    Ok(WriteRequest {
+        path: req_str(args, "path")?,
+        content: req_str(args, "content")?,
+    })
+}
+
+fn parse_batch_args(args: &Value) -> Result<BatchRequest, HashlineError> {
+    if let Ok(req) = serde_json::from_value::<BatchRequest>(args.clone()) {
+        return Ok(req);
+    }
+    if let Some(ops_val) = args.get("operations") {
+        let ops: Vec<BatchOp> = serde_json::from_value(ops_val.clone()).map_err(|err| {
+            HashlineError::new(
+                ErrorCode::BadShape,
+                format!("Invalid `batch.operations` payload: {err}"),
+            )
+        })?;
+        return Ok(BatchRequest { operations: ops });
+    }
+    Err(HashlineError::new(
+        ErrorCode::BadShape,
+        "Missing or invalid `operations` array in `batch`.",
+    ))
+}
+
+fn parse_undo_args(args: &Value) -> Result<UndoRequest, HashlineError> {
+    Ok(UndoRequest {
+        path: req_str(args, "path")?,
+    })
+}
+
+fn ok_response(id: Value, result: Value) -> Value {
+    serde_json::to_value(JsonRpcResponse {
+        jsonrpc: "2.0",
+        id,
+        result: Some(result),
+        error: None,
+    })
+    .expect("serializing JsonRpcResponse cannot fail")
+}
+
+fn error_response(id: Value, code: i64, message: String) -> Value {
+    serde_json::to_value(JsonRpcResponse {
+        jsonrpc: "2.0",
+        id,
+        result: None,
+        error: Some(JsonRpcError { code, message }),
+    })
+    .expect("serializing JsonRpcResponse cannot fail")
+}
+
+fn log_diag(server: &McpServer, message: &str) {
+    if let Some(path) = &server.log_file {
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(file, "[hashline-mcp] {message}");
+        }
+    } else {
+        eprintln!("[hashline-mcp] {message}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn test_server(ws: &TempDir, state: &TempDir) -> McpServer {
+        let engine = HashlineEngine::open(
+            Some(ws.path().to_path_buf()),
+            Some(ws.path().to_path_buf()),
+            true,
+            Some(state.path()),
+            "mcp-unit",
+        )
+        .unwrap();
+        McpServer {
+            engine,
+            log_file: None,
+        }
+    }
+
+    #[test]
+    fn mcp_lists_all_11_tools_and_executes_read_replace_and_error() {
+        let ws = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        fs::write(ws.path().join("sample.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+        let srv = test_server(&ws, &state);
+
+        let init = handle_raw_message(
+            &srv,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#,
+        )
+        .unwrap();
+        assert_eq!(init["result"]["serverInfo"]["name"], "hashline");
+
+        assert!(
+            handle_raw_message(
+                &srv,
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#
+            )
+            .is_none()
+        );
+
+        let list =
+            handle_raw_message(&srv, r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#).unwrap();
+        let tools = list["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 11);
+
+        let read_res = handle_raw_message(
+            &srv,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"read","arguments":{"path":"sample.rs"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(read_res["result"]["isError"], false);
+        assert_eq!(read_res["result"]["structuredContent"]["ok"], true);
+        let a0 = read_res["result"]["structuredContent"]["lines"][0]["anchor"]
+            .as_str()
+            .unwrap();
+
+        let rep_req = json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "replace",
+                "arguments": {
+                    "remove_from": a0,
+                    "remove_to": a0,
+                    "text": "fn alpha() {}"
+                }
+            }
+        });
+        let rep_res = handle_raw_message(&srv, &rep_req.to_string()).unwrap();
+        assert_eq!(rep_res["result"]["isError"], false);
+        assert!(
+            fs::read_to_string(ws.path().join("sample.rs"))
+                .unwrap()
+                .starts_with("fn alpha() {}")
+        );
+
+        // Stale anchor returns structured isError: true without crashing server
+        let err_res = handle_raw_message(
+            &srv,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"replace","arguments":{"remove_from":"zzzzz","remove_to":"zzzzz","text":"x"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(err_res["result"]["isError"], true);
+        assert_eq!(
+            err_res["result"]["structuredContent"]["error"]["code"],
+            "E_STALE_ANCHOR"
+        );
+    }
+}
