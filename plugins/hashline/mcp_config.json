@@ -1,0 +1,21 @@
+{
+  "mcpServers": {
+    "hashline": {
+      "command": "hashline",
+      "args": ["mcp"],
+      "tools": {
+        "read": { "eager": true },
+        "outline": { "eager": true },
+        "replace": { "eager": true },
+        "replace_match": { "eager": true },
+        "insert": { "eager": true },
+        "copy": { "eager": true },
+        "move": { "eager": true },
+        "grep": { "eager": true },
+        "write": { "eager": true },
+        "batch": { "eager": true },
+        "undo_last_change": { "eager": true }
+      }
+    }
+  }
+}

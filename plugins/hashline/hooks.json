@@ -1,0 +1,24 @@
+{
+  "hashline-strict-guard": {
+    "enabled": false,
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "hashline hook pre-tool-use",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "hashline hook session-start",
+        "timeout": 15
+      }
+    ]
+  }
+}

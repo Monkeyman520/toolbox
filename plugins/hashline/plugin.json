@@ -1,0 +1,11 @@
+{
+  "name": "hashline",
+  "displayName": "Hashline Edit Pro",
+  "description": "Allocation-based 5-character hash-anchored file reading, ripgrep search, tree-sitter outline, surgical editing, atomic batching, and persistent single-level undo across Antigravity App, CLI, and IDE.",
+  "version": "0.1.0",
+  "suggestedPrompts": [
+    "Use hashline outline and read to inspect this repository and make surgical anchor-based edits",
+    "Search for a symbol with hashline grep and update all matching call sites atomically with hashline batch",
+    "Switch to the strict hashline agent to edit files exclusively by 5-character anchors with persistent undo"
+  ]
+}
