@@ -7,14 +7,15 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::HashlineEngine;
-use crate::batch::{BatchOp, BatchRequest, execute_batch};
+use crate::batch::{BatchRequest, execute_batch_with_warnings, parse_batch_value};
 use crate::copy_move::{CopyMoveRequest, execute_copy, execute_move};
-use crate::edit::{InsertRequest, ReplaceRequest, execute_insert, execute_replace};
+use crate::edit::{InsertRequest, ReplaceRequest, execute_insert, execute_replace_with_warnings};
 use crate::error::{ContentBlock, ErrorCode, HashlineError, ToolOutput};
+use crate::fidelity::{RangeAliasTool, normalize_range_pair_args};
 use crate::grep::{GrepRequest, execute_grep};
 use crate::outline::{OutlineRequest, execute_outline};
 use crate::read::{ReadRequest, execute_read};
-use crate::replace_match::{ReplaceMatchRequest, execute_replace_match};
+use crate::replace_match::{ReplaceMatchRequest, execute_replace_match_with_warnings};
 use crate::undo::{UndoRequest, execute_undo};
 use crate::write::{WriteRequest, execute_write};
 
@@ -359,19 +360,26 @@ fn handle_tools_call(server: &McpServer, id: Value, params: Value) -> Value {
     };
 
     let args = parsed.arguments;
+    let strict_input = server
+        .engine
+        .config
+        .lock()
+        .map(|c| c.strict_input)
+        .unwrap_or(false);
     let res = match parsed.name.as_str() {
         "read" => parse_read_args(&args).and_then(|r| execute_read(&server.engine, &r)),
         "outline" => parse_outline_args(&args).and_then(|r| execute_outline(&server.engine, &r)),
-        "replace" => parse_replace_args(&args).and_then(|r| execute_replace(&server.engine, &r)),
-        "replace_match" => {
-            parse_replace_match_args(&args).and_then(|r| execute_replace_match(&server.engine, &r))
-        }
+        "replace" => parse_replace_args(&args, strict_input)
+            .and_then(|(r, w)| execute_replace_with_warnings(&server.engine, &r, w)),
+        "replace_match" => parse_replace_match_args(&args, strict_input)
+            .and_then(|(r, w)| execute_replace_match_with_warnings(&server.engine, &r, w)),
         "insert" => parse_insert_args(&args).and_then(|r| execute_insert(&server.engine, &r)),
         "copy" => parse_copy_move_args(&args).and_then(|r| execute_copy(&server.engine, &r)),
         "move" => parse_copy_move_args(&args).and_then(|r| execute_move(&server.engine, &r)),
         "grep" => parse_grep_args(&args).and_then(|r| execute_grep(&server.engine, &r)),
         "write" => parse_write_args(&args).and_then(|r| execute_write(&server.engine, &r)),
-        "batch" => parse_batch_args(&args).and_then(|r| execute_batch(&server.engine, &r)),
+        "batch" => parse_batch_args(&args, strict_input)
+            .and_then(|(r, w)| execute_batch_with_warnings(&server.engine, &r, &w)),
         "undo_last_change" => parse_undo_args(&args).and_then(|r| execute_undo(&server.engine, &r)),
         other => {
             return error_response(id, -32602, format!("Unknown tool: {other}"));
@@ -459,8 +467,18 @@ fn parse_outline_args(args: &Value) -> Result<OutlineRequest, HashlineError> {
     Ok(OutlineRequest { path, depth })
 }
 
-fn parse_replace_args(args: &Value) -> Result<ReplaceRequest, HashlineError> {
-    let text = match args.get("text") {
+fn parse_replace_args(
+    args: &Value,
+    strict_input: bool,
+) -> Result<(ReplaceRequest, Vec<String>), HashlineError> {
+    let obj = args.as_object().ok_or_else(|| {
+        HashlineError::new(
+            ErrorCode::BadShape,
+            "Tool `replace` arguments must be a JSON object.",
+        )
+    })?;
+    let norm = normalize_range_pair_args(obj, RangeAliasTool::Replace, strict_input, "")?;
+    let text = match obj.get("text") {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Array(arr)) => arr
             .iter()
@@ -474,26 +492,42 @@ fn parse_replace_args(args: &Value) -> Result<ReplaceRequest, HashlineError> {
             ));
         }
     };
-    Ok(ReplaceRequest {
-        remove_from: req_str(args, "remove_from")?,
-        remove_to: req_str(args, "remove_to")?,
-        text,
-        path: opt_str(args, "path"),
-    })
+    Ok((
+        ReplaceRequest {
+            remove_from: norm.from,
+            remove_to: norm.to,
+            text,
+            path: opt_str(args, "path"),
+        },
+        norm.warnings,
+    ))
 }
 
-fn parse_replace_match_args(args: &Value) -> Result<ReplaceMatchRequest, HashlineError> {
-    Ok(ReplaceMatchRequest {
-        replace_from: req_str(args, "replace_from")?,
-        replace_to: req_str(args, "replace_to")?,
-        needle: req_str(args, "match")?,
-        replacement: req_str(args, "replacement")?,
-        allow_embedded_match: args
-            .get("allowEmbeddedMatch")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        path: opt_str(args, "path"),
-    })
+fn parse_replace_match_args(
+    args: &Value,
+    strict_input: bool,
+) -> Result<(ReplaceMatchRequest, Vec<String>), HashlineError> {
+    let obj = args.as_object().ok_or_else(|| {
+        HashlineError::new(
+            ErrorCode::BadShape,
+            "Tool `replace_match` arguments must be a JSON object.",
+        )
+    })?;
+    let norm = normalize_range_pair_args(obj, RangeAliasTool::ReplaceMatch, strict_input, "")?;
+    Ok((
+        ReplaceMatchRequest {
+            replace_from: norm.from,
+            replace_to: norm.to,
+            needle: req_str(args, "match")?,
+            replacement: req_str(args, "replacement")?,
+            allow_embedded_match: args
+                .get("allowEmbeddedMatch")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            path: opt_str(args, "path"),
+        },
+        norm.warnings,
+    ))
 }
 
 fn parse_insert_args(args: &Value) -> Result<InsertRequest, HashlineError> {
@@ -563,23 +597,11 @@ fn parse_write_args(args: &Value) -> Result<WriteRequest, HashlineError> {
     })
 }
 
-fn parse_batch_args(args: &Value) -> Result<BatchRequest, HashlineError> {
-    if let Ok(req) = serde_json::from_value::<BatchRequest>(args.clone()) {
-        return Ok(req);
-    }
-    if let Some(ops_val) = args.get("operations") {
-        let ops: Vec<BatchOp> = serde_json::from_value(ops_val.clone()).map_err(|err| {
-            HashlineError::new(
-                ErrorCode::BadShape,
-                format!("Invalid `batch.operations` payload: {err}"),
-            )
-        })?;
-        return Ok(BatchRequest { operations: ops });
-    }
-    Err(HashlineError::new(
-        ErrorCode::BadShape,
-        "Missing or invalid `operations` array in `batch`.",
-    ))
+fn parse_batch_args(
+    args: &Value,
+    strict_input: bool,
+) -> Result<(BatchRequest, Vec<Vec<String>>), HashlineError> {
+    parse_batch_value(args, strict_input, false)
 }
 
 fn parse_undo_args(args: &Value) -> Result<UndoRequest, HashlineError> {
@@ -708,6 +730,191 @@ mod tests {
         assert_eq!(
             err_res["result"]["structuredContent"]["error"]["code"],
             "E_STALE_ANCHOR"
+        );
+    }
+
+    #[test]
+    fn mcp_normalizes_range_aliases_respects_strict_and_redirects_misdirected_replace() {
+        let ws = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let file = ws.path().join("demo.rs");
+        fs::write(&file, "let alpha = 1;\nlet beta = 2;\nlet gamma = 3;\n").unwrap();
+        let srv = test_server(&ws, &state);
+
+        // Canonical tools/list schemas remain unchanged.
+        let list =
+            handle_raw_message(&srv, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).unwrap();
+        let tools = list["result"]["tools"].as_array().unwrap();
+        let rep_schema = tools.iter().find(|t| t["name"] == "replace").unwrap();
+        assert!(rep_schema["inputSchema"]["properties"]["remove_from"].is_object());
+        assert!(rep_schema["inputSchema"]["properties"]["replace_from"].is_null());
+        let rm_schema = tools.iter().find(|t| t["name"] == "replace_match").unwrap();
+        assert!(rm_schema["inputSchema"]["properties"]["replace_from"].is_object());
+        assert!(rm_schema["inputSchema"]["properties"]["remove_from"].is_null());
+
+        let read_res = handle_raw_message(
+            &srv,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"read","arguments":{"path":"demo.rs"}}}"#,
+        )
+        .unwrap();
+        let lines = read_res["result"]["structuredContent"]["lines"]
+            .as_array()
+            .unwrap();
+        let a0 = lines[0]["anchor"].as_str().unwrap().to_string();
+        let a1 = lines[1]["anchor"].as_str().unwrap().to_string();
+        let a2 = lines[2]["anchor"].as_str().unwrap().to_string();
+
+        // Aliased replace succeeds with [W_BAD_SHAPE] in text and structuredContent.warnings.
+        let aliased_rep = handle_raw_message(
+            &srv,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "replace",
+                    "arguments": {
+                        "replace_from": a0,
+                        "replace_to": a0,
+                        "text": "let alpha = 10;"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(aliased_rep["result"]["isError"], false);
+        assert!(
+            aliased_rep["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("[W_BAD_SHAPE]")
+        );
+        let rep_warns = aliased_rep["result"]["structuredContent"]["warnings"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rep_warns.len(), 2);
+        assert_eq!(
+            aliased_rep["result"]["structuredContent"]["metrics"]["warnings"],
+            2
+        );
+
+        // Aliased replace_match succeeds with [W_BAD_SHAPE].
+        let aliased_rm = handle_raw_message(
+            &srv,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "replace_match",
+                    "arguments": {
+                        "remove_from": a1,
+                        "remove_to": a1,
+                        "match": "beta",
+                        "replacement": "beta_v2"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(aliased_rm["result"]["isError"], false);
+        assert_eq!(
+            aliased_rm["result"]["structuredContent"]["warnings"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+
+        // Misdirected replace carrying match/replacement or old_string/new_string fails with guidance.
+        let mis = handle_raw_message(
+            &srv,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "replace",
+                    "arguments": {
+                        "remove_from": a2,
+                        "remove_to": a2,
+                        "match": "gamma",
+                        "replacement": "delta"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(mis["result"]["isError"], true);
+        assert_eq!(
+            mis["result"]["structuredContent"]["error"]["code"],
+            "E_BAD_SHAPE"
+        );
+        assert!(
+            mis["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("replace_match")
+        );
+
+        // Conflict (both canonical and alias) fails with E_BAD_SHAPE.
+        let conflict = handle_raw_message(
+            &srv,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "replace",
+                    "arguments": {
+                        "remove_from": a2,
+                        "replace_from": a2,
+                        "remove_to": a2,
+                        "text": "let gamma = 30;"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(conflict["result"]["isError"], true);
+        assert_eq!(
+            conflict["result"]["structuredContent"]["error"]["code"],
+            "E_BAD_SHAPE"
+        );
+
+        // strictInput=true rejects aliased calls without mutating disk.
+        srv.engine.config.lock().unwrap().strict_input = true;
+        let strict_rep = handle_raw_message(
+            &srv,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "replace",
+                    "arguments": {
+                        "replace_from": a2,
+                        "replace_to": a2,
+                        "text": "let gamma = 99;"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(strict_rep["result"]["isError"], true);
+        assert_eq!(
+            strict_rep["result"]["structuredContent"]["error"]["code"],
+            "E_BAD_SHAPE"
+        );
+        assert!(
+            fs::read_to_string(&file)
+                .unwrap()
+                .contains("let gamma = 3;\n")
         );
     }
 }

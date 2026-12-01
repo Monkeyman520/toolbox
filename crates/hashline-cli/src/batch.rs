@@ -2,14 +2,17 @@ use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::HashlineEngine;
 use crate::edit::{
     check_optional_path, commit_single_file_edit, resolve_owned_anchor, verify_served_range,
 };
 use crate::error::{ErrorCode, HashlineError, HashlineResult, ToolOutput};
-use crate::fidelity::{parse_edit_payload_lines, sanitize_anchor, sanitize_edit_text};
+use crate::fidelity::{
+    RangeAliasTool, normalize_range_pair_args, parse_edit_payload_lines, sanitize_anchor,
+    sanitize_edit_text,
+};
 use crate::fs_util::{TextFile, atomic_write_file, load_text_file, reconstruct_bytes};
 use crate::hasher::content_checksum;
 use crate::replace_match::{
@@ -77,7 +80,7 @@ enum PlannedEditKind {
         lines: Vec<String>,
         eols: Vec<Option<String>>,
     },
-    /// Inserts before or after `anchor_idx` (allows one `before` + one `after` on same line).
+    /// Inserts before or after `anchor_idx` (multiple ops sharing `(anchor_idx, is_before)` coalesce in order).
     InsertEdge {
         anchor_idx: usize,
         is_before: bool,
@@ -96,7 +99,142 @@ struct PlannedEdit {
     cross_file_move_source: Option<(PathBuf, usize, usize)>,
 }
 
+/// Parse a JSON batch payload (`{ "operations": [...] }`, or optionally a bare `[...]` array)
+/// while applying the same parameter-alias normalization, conflict checks, and `replace`→`replace_match`
+/// misdirected-call guidance used by top-level MCP tools.
+pub fn parse_batch_value(
+    raw: &Value,
+    strict_input: bool,
+    allow_bare_array: bool,
+) -> HashlineResult<(BatchRequest, Vec<Vec<String>>)> {
+    let ops_arr = if let Some(arr) = raw.get("operations").and_then(Value::as_array) {
+        arr
+    } else if allow_bare_array {
+        raw.as_array().ok_or_else(|| {
+            HashlineError::new(
+                ErrorCode::BadShape,
+                "Batch input must be JSON `{ \"operations\": [...] }` or a JSON array of operations.",
+            )
+        })?
+    } else {
+        return Err(HashlineError::new(
+            ErrorCode::BadShape,
+            "Missing or invalid `operations` array in `batch`.",
+        ));
+    };
+
+    let mut operations = Vec::with_capacity(ops_arr.len());
+    let mut op_warnings = Vec::with_capacity(ops_arr.len());
+
+    for (idx, op_val) in ops_arr.iter().enumerate() {
+        let prefix = format!("Batch op #{}: ", idx + 1);
+        let obj = op_val.as_object().ok_or_else(|| {
+            HashlineError::new(
+                ErrorCode::BadShape,
+                format!("{prefix}operation must be a JSON object."),
+            )
+        })?;
+        let op_name = obj.get("op").and_then(Value::as_str).ok_or_else(|| {
+            HashlineError::new(
+                ErrorCode::BadShape,
+                format!("{prefix}missing or non-string required field `op`."),
+            )
+        })?;
+
+        match op_name {
+            "replace" => {
+                let norm =
+                    normalize_range_pair_args(obj, RangeAliasTool::Replace, strict_input, &prefix)?;
+                let text = match obj.get("text") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(Value::Array(arr)) => arr
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    _ => {
+                        return Err(HashlineError::new(
+                            ErrorCode::BadShape,
+                            format!("{prefix}missing or invalid `text` field (expected string)."),
+                        ));
+                    }
+                };
+                let path = obj.get("path").and_then(Value::as_str).map(String::from);
+                operations.push(BatchOp::Replace {
+                    remove_from: norm.from,
+                    remove_to: norm.to,
+                    text,
+                    path,
+                });
+                op_warnings.push(norm.warnings);
+            }
+            "replace_match" => {
+                let norm = normalize_range_pair_args(
+                    obj,
+                    RangeAliasTool::ReplaceMatch,
+                    strict_input,
+                    &prefix,
+                )?;
+                let needle = obj
+                    .get("match")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+                    .ok_or_else(|| {
+                        HashlineError::new(
+                            ErrorCode::BadShape,
+                            format!("{prefix}missing or non-string required field `match`."),
+                        )
+                    })?;
+                let replacement = obj
+                    .get("replacement")
+                    .and_then(Value::as_str)
+                    .map(String::from)
+                    .ok_or_else(|| {
+                        HashlineError::new(
+                            ErrorCode::BadShape,
+                            format!("{prefix}missing or non-string required field `replacement`."),
+                        )
+                    })?;
+                let allow_embedded_match = obj
+                    .get("allowEmbeddedMatch")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let path = obj.get("path").and_then(Value::as_str).map(String::from);
+                operations.push(BatchOp::ReplaceMatch {
+                    replace_from: norm.from,
+                    replace_to: norm.to,
+                    needle,
+                    replacement,
+                    allow_embedded_match,
+                    path,
+                });
+                op_warnings.push(norm.warnings);
+            }
+            _ => {
+                let parsed: BatchOp = serde_json::from_value(op_val.clone()).map_err(|err| {
+                    HashlineError::new(
+                        ErrorCode::BadShape,
+                        format!("Invalid `batch.operations` payload ({prefix}{err})"),
+                    )
+                })?;
+                operations.push(parsed);
+                op_warnings.push(Vec::new());
+            }
+        }
+    }
+
+    Ok((BatchRequest { operations }, op_warnings))
+}
+
 pub fn execute_batch(engine: &HashlineEngine, req: &BatchRequest) -> HashlineResult<ToolOutput> {
+    execute_batch_with_warnings(engine, req, &[])
+}
+
+pub fn execute_batch_with_warnings(
+    engine: &HashlineEngine,
+    req: &BatchRequest,
+    op_pre_warnings: &[Vec<String>],
+) -> HashlineResult<ToolOutput> {
     if req.operations.is_empty() {
         return Err(HashlineError::new(
             ErrorCode::BadShape,
@@ -136,7 +274,7 @@ pub fn execute_batch(engine: &HashlineEngine, req: &BatchRequest) -> HashlineRes
                 let sf = sanitize_anchor(remove_from, "remove_from", strict_input)?;
                 let st = sanitize_anchor(remove_to, "remove_to", strict_input)?;
                 let stext = sanitize_edit_text(text, strict_input)?;
-                let mut warnings = Vec::new();
+                let mut warnings = op_pre_warnings.get(op_idx).cloned().unwrap_or_default();
                 warnings.extend(sf.warnings);
                 warnings.extend(st.warnings);
                 warnings.extend(stext.warnings);
@@ -204,7 +342,7 @@ pub fn execute_batch(engine: &HashlineEngine, req: &BatchRequest) -> HashlineRes
                 let norm_needle = normalize_match_needle(needle)?;
                 let rep_lines = normalize_replacement_lines(replacement)?;
 
-                let mut warnings = Vec::new();
+                let mut warnings = op_pre_warnings.get(op_idx).cloned().unwrap_or_default();
                 warnings.extend(sf.warnings);
                 warnings.extend(st.warnings);
 
@@ -497,11 +635,10 @@ pub fn execute_batch(engine: &HashlineEngine, req: &BatchRequest) -> HashlineRes
         }
     }
 
-    // Validate disjoint ranges per file; permit at most one `before` and one `after` on the same anchor line
-    // (provided no ReplaceRange covers that line).
+    // Validate disjoint ranges per file; allow multiple `before`/`after` inserts on the same anchor
+    // (coalesced in operations order), provided no ReplaceRange covers that anchor line.
     for (fk, edits) in &by_file {
         let mut occupied_ranges: Vec<(usize, usize, usize)> = Vec::new();
-        let mut edge_slots: HashMap<(usize, bool), usize> = HashMap::new();
         let mut insert_anchors: Vec<(usize, usize)> = Vec::new();
 
         for pe in edits {
@@ -523,23 +660,7 @@ pub fn execute_batch(engine: &HashlineEngine, req: &BatchRequest) -> HashlineRes
                     }
                     occupied_ranges.push((*start, *end_excl, pe.op_index));
                 }
-                PlannedEditKind::InsertEdge {
-                    anchor_idx,
-                    is_before,
-                    ..
-                } => {
-                    if let Some(&prev_op) = edge_slots.get(&(*anchor_idx, *is_before)) {
-                        return Err(HashlineError::new(
-                            ErrorCode::BatchOverlap,
-                            format!(
-                                "Batch operations #{} and #{} target the same anchor/direction (line {}) in `{fk}`; whole batch aborted unwritten.",
-                                prev_op + 1,
-                                pe.op_index + 1,
-                                anchor_idx + 1
-                            ),
-                        ));
-                    }
-                    edge_slots.insert((*anchor_idx, *is_before), pe.op_index);
+                PlannedEditKind::InsertEdge { anchor_idx, .. } => {
                     insert_anchors.push((*anchor_idx, pe.op_index));
                 }
             }
@@ -572,14 +693,28 @@ pub fn execute_batch(engine: &HashlineEngine, req: &BatchRequest) -> HashlineRes
         let mut all_hints = Vec::new();
 
         // Build unified list of `(old_start, old_end_excl, lines, eols)` sorted ascending.
-        // For same-line `before` + `after` insertions, `before` has position `(idx, idx)` and `after` has `(idx + 1, idx + 1)`.
+        // Multiple InsertEdge ops on the same `(anchor_idx, is_before)` coalesce in `operations` order.
         struct Segment {
             start: usize,
             end_excl: usize,
+            /// Disambiguates segments sharing `(start, end_excl)`:
+            /// 0 = `after` line `start - 1`, 1 = `before` line `start`, 2 = `ReplaceRange`.
+            sub_order: u8,
             lines: Vec<String>,
             eols: Vec<Option<String>>,
         }
         let mut segments = Vec::new();
+        #[derive(Default)]
+        struct EdgePayload {
+            lines: Vec<String>,
+            eols: Vec<Option<String>>,
+        }
+        let mut merged_edges: BTreeMap<(usize, bool), EdgePayload> = BTreeMap::new();
+        let mut empty_before_lines = Vec::new();
+        let mut empty_before_eols = Vec::new();
+        let mut empty_after_lines = Vec::new();
+        let mut empty_after_eols = Vec::new();
+
         for pe in edits {
             all_warnings.extend(pe.warnings);
             all_hints.extend(pe.hints);
@@ -592,6 +727,7 @@ pub fn execute_batch(engine: &HashlineEngine, req: &BatchRequest) -> HashlineRes
                 } => segments.push(Segment {
                     start,
                     end_excl,
+                    sub_order: 2,
                     lines,
                     eols,
                 }),
@@ -601,23 +737,50 @@ pub fn execute_batch(engine: &HashlineEngine, req: &BatchRequest) -> HashlineRes
                     lines,
                     eols,
                 } => {
-                    let (s, e) = if tf.is_empty_file() && anchor_idx == 0 {
-                        (0, 1)
-                    } else if is_before {
-                        (anchor_idx, anchor_idx)
+                    if tf.is_empty_file() && anchor_idx == 0 {
+                        if is_before {
+                            empty_before_lines.extend(lines);
+                            empty_before_eols.extend(eols);
+                        } else {
+                            empty_after_lines.extend(lines);
+                            empty_after_eols.extend(eols);
+                        }
                     } else {
-                        (anchor_idx + 1, anchor_idx + 1)
-                    };
-                    segments.push(Segment {
-                        start: s,
-                        end_excl: e,
-                        lines,
-                        eols,
-                    });
+                        let entry = merged_edges.entry((anchor_idx, is_before)).or_default();
+                        entry.lines.extend(lines);
+                        entry.eols.extend(eols);
+                    }
                 }
             }
         }
-        segments.sort_by_key(|s| (s.start, s.end_excl));
+        if !empty_before_lines.is_empty() || !empty_after_lines.is_empty() {
+            let mut lines = empty_before_lines;
+            let mut eols = empty_before_eols;
+            lines.extend(empty_after_lines);
+            eols.extend(empty_after_eols);
+            segments.push(Segment {
+                start: 0,
+                end_excl: 1,
+                sub_order: 2,
+                lines,
+                eols,
+            });
+        }
+        for ((anchor_idx, is_before), payload) in merged_edges {
+            let (s, e, sub_order) = if is_before {
+                (anchor_idx, anchor_idx, 1)
+            } else {
+                (anchor_idx + 1, anchor_idx + 1, 0)
+            };
+            segments.push(Segment {
+                start: s,
+                end_excl: e,
+                sub_order,
+                lines: payload.lines,
+                eols: payload.eols,
+            });
+        }
+        segments.sort_by_key(|s| (s.start, s.end_excl, s.sub_order));
 
         let mut new_lines = Vec::new();
         let mut new_endings = Vec::new();
@@ -754,4 +917,245 @@ pub fn execute_batch(engine: &HashlineEngine, req: &BatchRequest) -> HashlineRes
             "text": combined_text,
         }),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    use crate::read::{ReadRequest, execute_read};
+    use crate::undo::{UndoRequest, execute_undo};
+
+    fn test_engine(ws: &TempDir, state: &TempDir) -> HashlineEngine {
+        HashlineEngine::open(
+            Some(ws.path().to_path_buf()),
+            Some(ws.path().to_path_buf()),
+            true,
+            Some(state.path()),
+            "batch-unit",
+        )
+        .unwrap()
+    }
+
+    fn read_anchors(eng: &HashlineEngine, path: &str) -> Vec<String> {
+        let out = execute_read(
+            eng,
+            &ReadRequest {
+                path: path.into(),
+                offset: None,
+                limit: None,
+            },
+        )
+        .unwrap();
+        out.structured_content["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["anchor"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn coalesces_multiple_same_anchor_same_direction_inserts_copies_and_moves_in_order() {
+        let ws = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let file = ws.path().join("imports.rs");
+        fs::write(&file, "use std::io;\nfn main() {}\nfn helper() {}\n").unwrap();
+        let eng = test_engine(&ws, &state);
+        let a = read_anchors(&eng, "imports.rs");
+
+        // Multiple `before` + multiple `after` (including insert, copy, and move) on same anchor.
+        let out = execute_batch(
+            &eng,
+            &BatchRequest {
+                operations: vec![
+                    BatchOp::Insert {
+                        anchor: a[0].clone(),
+                        direction: "before".into(),
+                        text: "// header 1".into(),
+                        path: None,
+                    },
+                    BatchOp::Insert {
+                        anchor: a[0].clone(),
+                        direction: "before".into(),
+                        text: "// header 2".into(),
+                        path: None,
+                    },
+                    BatchOp::Insert {
+                        anchor: a[0].clone(),
+                        direction: "after".into(),
+                        text: "use std::fs;".into(),
+                        path: None,
+                    },
+                    BatchOp::Copy {
+                        source_from: a[1].clone(),
+                        source_to: a[1].clone(),
+                        anchor: a[0].clone(),
+                        direction: "after".into(),
+                        path: None,
+                    },
+                    BatchOp::Move {
+                        source_from: a[2].clone(),
+                        source_to: a[2].clone(),
+                        anchor: a[0].clone(),
+                        direction: "after".into(),
+                        path: None,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+        assert!(!out.is_error);
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "// header 1\n// header 2\nuse std::io;\nuse std::fs;\nfn main() {}\nfn helper() {}\nfn main() {}\n"
+        );
+
+        // Single undo reverts all coalesced operations atomically.
+        execute_undo(
+            &eng,
+            &UndoRequest {
+                path: "imports.rs".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&file).unwrap(),
+            "use std::io;\nfn main() {}\nfn helper() {}\n"
+        );
+    }
+
+    #[test]
+    fn coalesces_empty_file_and_no_trailing_newline_inserts_while_preserving_replace_overlap() {
+        let ws = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let empty_file = ws.path().join("empty.txt");
+        let no_eof_file = ws.path().join("no_eof.txt");
+        fs::write(&empty_file, "").unwrap();
+        fs::write(&no_eof_file, "first").unwrap();
+        let eng = test_engine(&ws, &state);
+
+        // Multiple inserts seeding an empty file coalesce into a single (0, 1) replacement.
+        let ea = read_anchors(&eng, "empty.txt");
+        execute_batch(
+            &eng,
+            &BatchRequest {
+                operations: vec![
+                    BatchOp::Insert {
+                        anchor: ea[0].clone(),
+                        direction: "after".into(),
+                        text: "line1".into(),
+                        path: None,
+                    },
+                    BatchOp::Insert {
+                        anchor: ea[0].clone(),
+                        direction: "after".into(),
+                        text: "line2".into(),
+                        path: None,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&empty_file).unwrap(), "line1\nline2");
+
+        // Multiple inserts after last line of a file without trailing newline keep internal newline
+        // while preserving no trailing newline at EOF.
+        let na = read_anchors(&eng, "no_eof.txt");
+        execute_batch(
+            &eng,
+            &BatchRequest {
+                operations: vec![
+                    BatchOp::Insert {
+                        anchor: na[0].clone(),
+                        direction: "after".into(),
+                        text: "second".into(),
+                        path: None,
+                    },
+                    BatchOp::Insert {
+                        anchor: na[0].clone(),
+                        direction: "after".into(),
+                        text: "third".into(),
+                        path: None,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(&no_eof_file).unwrap(),
+            "first\nsecond\nthird"
+        );
+
+        // Insert on a line covered by ReplaceRange still fails with [E_BATCH_OVERLAP].
+        let na2 = read_anchors(&eng, "no_eof.txt");
+        let err = execute_batch(
+            &eng,
+            &BatchRequest {
+                operations: vec![
+                    BatchOp::Replace {
+                        remove_from: na2[0].clone(),
+                        remove_to: na2[1].clone(),
+                        text: "replaced".into(),
+                        path: None,
+                    },
+                    BatchOp::Insert {
+                        anchor: na2[1].clone(),
+                        direction: "after".into(),
+                        text: "conflict".into(),
+                        path: None,
+                    },
+                ],
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::BatchOverlap);
+        assert_eq!(
+            fs::read_to_string(&no_eof_file).unwrap(),
+            "first\nsecond\nthird"
+        );
+    }
+
+    #[test]
+    fn parse_batch_value_handles_aliases_conflicts_strict_and_misdirected_replace() {
+        let aliased = json!({
+            "operations": [
+                { "op": "replace", "replace_from": "aaaaa", "replace_to": "bbbbb", "text": "x" },
+                { "op": "replace_match", "remove_from": "ccccc", "remove_to": "ddddd", "match": "foo", "replacement": "bar" }
+            ]
+        });
+        let (req, warns) = parse_batch_value(&aliased, false, false).unwrap();
+        assert_eq!(req.operations.len(), 2);
+        assert_eq!(warns[0].len(), 2);
+        assert!(warns[0][0].contains("[W_BAD_SHAPE]"));
+        assert_eq!(warns[1].len(), 2);
+        assert!(warns[1][0].contains("[W_BAD_SHAPE]"));
+
+        // Strict input rejects aliases.
+        let strict_err = parse_batch_value(&aliased, true, false).unwrap_err();
+        assert_eq!(strict_err.code, ErrorCode::BadShape);
+
+        // Canonical + alias conflict rejected even when strict_input=false.
+        let conflict = json!({
+            "operations": [
+                { "op": "replace", "remove_from": "aaaaa", "replace_from": "aaaaa", "remove_to": "bbbbb", "text": "x" }
+            ]
+        });
+        assert_eq!(
+            parse_batch_value(&conflict, false, false).unwrap_err().code,
+            ErrorCode::BadShape
+        );
+
+        // Misdirected replace with match/replacement or old_string/new_string guides to replace_match.
+        let misdirected = json!({
+            "operations": [
+                { "op": "replace", "remove_from": "aaaaa", "remove_to": "bbbbb", "text": "x", "old_string": "foo", "new_string": "bar" }
+            ]
+        });
+        let err = parse_batch_value(&misdirected, false, false).unwrap_err();
+        assert_eq!(err.code, ErrorCode::BadShape);
+        assert!(err.message.contains("replace_match"));
+    }
 }

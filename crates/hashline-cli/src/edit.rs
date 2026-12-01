@@ -372,6 +372,14 @@ pub fn execute_replace(
     engine: &HashlineEngine,
     req: &ReplaceRequest,
 ) -> HashlineResult<ToolOutput> {
+    execute_replace_with_warnings(engine, req, Vec::new())
+}
+
+pub fn execute_replace_with_warnings(
+    engine: &HashlineEngine,
+    req: &ReplaceRequest,
+    extra_warnings: Vec<String>,
+) -> HashlineResult<ToolOutput> {
     let (strict_input, require_path) = engine
         .config
         .lock()
@@ -383,7 +391,7 @@ pub fn execute_replace(
     let s_to = sanitize_anchor(&req.remove_to, "remove_to", strict_input)?;
     let s_text = sanitize_edit_text(&req.text, strict_input)?;
 
-    let mut warnings = Vec::new();
+    let mut warnings = extra_warnings;
     warnings.extend(s_from.warnings);
     warnings.extend(s_to.warnings);
     warnings.extend(s_text.warnings);

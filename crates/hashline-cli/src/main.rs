@@ -2,7 +2,7 @@ use std::io::Read;
 
 use clap::Parser;
 use hashline_cli::HashlineEngine;
-use hashline_cli::batch::{BatchOp, BatchRequest, execute_batch};
+use hashline_cli::batch::{execute_batch_with_warnings, parse_batch_value};
 use hashline_cli::cli::{Cli, Command, HookEvent};
 use hashline_cli::copy_move::{CopyMoveRequest, execute_copy, execute_move};
 use hashline_cli::edit::{InsertRequest, ReplaceRequest, execute_insert, execute_replace};
@@ -196,17 +196,15 @@ async fn main() {
                 Some(s) => s,
                 None => read_stdin_to_string()?,
             };
-            let req = if let Ok(r) = serde_json::from_str::<BatchRequest>(&raw) {
-                r
-            } else if let Ok(ops) = serde_json::from_str::<Vec<BatchOp>>(&raw) {
-                BatchRequest { operations: ops }
-            } else {
-                return Err(HashlineError::new(
+            let val: serde_json::Value = serde_json::from_str(&raw).map_err(|_| {
+                HashlineError::new(
                     ErrorCode::BadShape,
                     "Batch input must be JSON `{ \"operations\": [...] }` or a JSON array of operations.",
-                ));
-            };
-            execute_batch(&eng, &req).map(Some)
+                )
+            })?;
+            let strict_input = eng.config.lock().map(|c| c.strict_input).unwrap_or(false);
+            let (req, op_warnings) = parse_batch_value(&val, strict_input, true)?;
+            execute_batch_with_warnings(&eng, &req, &op_warnings).map(Some)
         }),
         Command::Undo(args) => open_engine(None)
             .and_then(|eng| execute_undo(&eng, &UndoRequest { path: args.path }).map(Some)),

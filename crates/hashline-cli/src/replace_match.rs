@@ -162,6 +162,14 @@ pub fn execute_replace_match(
     engine: &HashlineEngine,
     req: &ReplaceMatchRequest,
 ) -> HashlineResult<ToolOutput> {
+    execute_replace_match_with_warnings(engine, req, Vec::new())
+}
+
+pub fn execute_replace_match_with_warnings(
+    engine: &HashlineEngine,
+    req: &ReplaceMatchRequest,
+    extra_warnings: Vec<String>,
+) -> HashlineResult<ToolOutput> {
     let (strict_input, require_path) = engine
         .config
         .lock()
@@ -175,7 +183,7 @@ pub fn execute_replace_match(
     let needle = normalize_match_needle(&req.needle)?;
     let rep_lines = normalize_replacement_lines(&req.replacement)?;
 
-    let mut warnings = Vec::new();
+    let mut warnings = extra_warnings;
     warnings.extend(s_from.warnings);
     warnings.extend(s_to.warnings);
 
