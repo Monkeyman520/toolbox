@@ -1,7 +1,7 @@
 # Hash-Anchored Agent Editing Tool & Multi-Host / Antigravity Plugin (`hashline`)
 
 **Spec ID:** 0003
-**Status:** Implemented
+**Status:** Implemented (amended/refined by [0004-hashline-p0-usability-fidelity.md](./0004-hashline-p0-usability-fidelity.md))
 **Date:** 2026-12-01
 **Sources:** User request (`/grimoire-refine`) and settled decisions (Round 1 A1–A4); [ADR-0001](../adr/0001-rust-embedded-quickjs-codemode-distribution.md), [ADR-0002](../adr/0002-antigravity-plugin-coexistence-and-host-boundaries.md), [ADR-0003](../adr/0003-rust-native-hashline-engine-and-mcp-batch-write-parity.md), [ADR-0004](../adr/0004-multi-host-agent-distribution-and-antigravity-surface-parity.md); `npm:pi-hashline-edit-pro@7.2.1` verified package specification; Antigravity official docs (`antigravity.google/docs/{plugins,mcp,hooks}.md`, `agy-customizations/docs/{plugins,mcp_servers,hooks}.md`); `d:\work\toolbox\Cargo.toml`.
 
@@ -66,7 +66,7 @@
   - Creates missing parent directories, writes atomically with path-identity check (`[E_PATH_CHANGED]`), clears per-file undo history on success, and appends configurable `autoReadWrite` output (`full` default, `summary`, or `off`).
 - **REQ-T11 (MCP-Native Atomic `batch`):** Accepts `{ operations: Array<BatchOp> }` where each op is `replace`, `replace_match`, `insert`, `copy`, or `move` ([ADR-0003](../adr/0003-rust-native-hashline-engine-and-mcp-batch-write-parity.md)).
   - Validates every operation against the pre-batch file state before writing any bytes.
-  - Enforces disjoint ranges per file (`[E_BATCH_OVERLAP]`), permitting one `before` + one `after` insertion/copy/cross-file move on the same anchor line.
+  - Enforces disjoint ranges per file (`[E_BATCH_OVERLAP]`), permitting one `before` + one `after` insertion/copy/cross-file move on the same anchor line (amended by [0004-hashline-p0-usability-fidelity.md](./0004-hashline-p0-usability-fidelity.md) **REQ-P01** to coalesce multiple same-anchor, same-direction `InsertEdge` operations in `operations` array order).
   - Commits atomically per destination file with one combined post-edit diff (carrying fresh anchors) and one single-level undo entry per modified file; aborts unwritten (`[E_OP_ABORTED]`) on file drift or commit failure.
 - **REQ-T12 (Structured Result & Error Code Contract):** Every tool returns both concise model-visible text `content` and machine-readable `structuredContent` (`{ ok: true, kind, ... }` or `{ ok: false, kind: "error", error: { code, message } }`, with `isError: true` on failure), preserving upstream `E_*`, `W_*`, and `H_*` diagnostic codes.
 
