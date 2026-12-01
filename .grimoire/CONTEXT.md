@@ -10,8 +10,16 @@
   - communicates with AntigravityPlugin
 
 ### AntigravityPlugin
-- **Definition:** A native Google Antigravity customization bundle stored under `plugins/<name>/` (or installed to `~/.gemini/config/plugins/<name>/` or `.agents/plugins/<name>/`) containing a root `plugin.json` manifest, `mcp_config.json` (Stdio MCP server), root-level `hooks.json` (lifecycle hooks), `agents/*.md` (Custom Agents), `skills/*/SKILL.md` (progressive-disclosure skills), and `rules/AGENTS.md` (always-on guidance).
+- **Definition:** A native Google Antigravity customization bundle usable across Antigravity App, Antigravity CLI (`agy`), and Antigravity IDE, stored under `plugins/<name>/` (or installed to `~/.gemini/config/plugins/<name>/` or `.agents/plugins/<name>/`). Contains a root `plugin.json` manifest, `mcp_config.json` (Stdio MCP server), root-level `hooks.json` (lifecycle hooks), `agents/*.md` (Custom Agents), `skills/*/SKILL.md` (progressive-disclosure skills), and `rules/AGENTS.md` (always-on guidance).
 - **Synonyms:** Antigravity Extension
 - **Relationships:**
   - belongs to `toolbox`
-  - depends on CodeMode
+  - communicates with CodeMode
+  - communicates with HashlineEdit
+
+### HashlineEdit
+- **Definition:** A `pi-hashline-edit-pro` (v7.2.1)-parity hash-anchored file inspection and editing engine where every served line receives an exclusively allocated, session-scoped 5-character lowercase tokenizer-friendly anchor (`anchor│content`) backed by a curated 1,353,139-entry table, canonicalized xxHash32 line checksums, and SQLite-persisted snapshots and single-level undo. Stale or drifted anchors are strictly rejected with fresh-anchor feedback rather than fuzzy-matched. Exposes the 9 upstream operations (`read`, `outline`, `replace`, `replace_match`, `insert`, `copy`, `move`, `grep`, `undo_last_change`) plus MCP-native `write` (with hash-echo protection and auto-read) and explicit atomic `batch`.
+- **Synonyms:** Hashline, `hashline`, `pi-hashline-edit-pro` parity
+- **Relationships:**
+  - belongs to `toolbox`
+  - communicates with AntigravityPlugin
