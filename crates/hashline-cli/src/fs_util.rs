@@ -160,7 +160,7 @@ pub struct FileFingerprint {
     pub id: String,
     pub len: u64,
     pub mtime_ns: u128,
-    pub content_hash: u32,
+    pub content_hash: u64,
 }
 
 pub fn fingerprint_from_meta(

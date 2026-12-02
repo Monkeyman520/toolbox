@@ -7,15 +7,15 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::config::ensure_state_dir;
 use crate::error::{ErrorCode, HashlineError, HashlineResult};
 
-const STORE_VERSION: &str = "7";
+const STORE_VERSION: &str = "8";
 const BUSY_TIMEOUT_MS: u32 = 5_000;
 
 #[derive(Debug, Clone)]
 pub struct FileSnapshotRecord {
     pub path: String,
-    pub content_hash: u32,
+    pub content_hash: u64,
     pub anchors: Vec<String>,
-    pub checksums: Vec<u32>,
+    pub checksums: Vec<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -24,8 +24,8 @@ pub struct UndoRecord {
     pub pre_bytes: Vec<u8>,
     pub post_bytes: Vec<u8>,
     pub pre_anchors: Vec<String>,
-    pub pre_checksums: Vec<u32>,
-    pub post_hash: u32,
+    pub pre_checksums: Vec<u64>,
+    pub post_hash: u64,
     pub updated_at: i64,
 }
 
@@ -189,7 +189,7 @@ impl HashStore {
         let Ok(anchors) = serde_json::from_str::<Vec<String>>(&anchors_json) else {
             return Ok(None);
         };
-        let Ok(checksums) = serde_json::from_str::<Vec<u32>>(&checksums_json) else {
+        let Ok(checksums) = serde_json::from_str::<Vec<u64>>(&checksums_json) else {
             return Ok(None);
         };
         if anchors.len() != checksums.len() {
@@ -197,7 +197,7 @@ impl HashStore {
         }
         Ok(Some(FileSnapshotRecord {
             path: key,
-            content_hash: hash as u32,
+            content_hash: hash as u64,
             anchors,
             checksums,
         }))
@@ -206,9 +206,9 @@ impl HashStore {
     pub fn save_snapshot(
         &self,
         path: &Path,
-        content_hash: u32,
+        content_hash: u64,
         anchors: &[String],
-        checksums: &[u32],
+        checksums: &[u64],
     ) -> HashlineResult<()> {
         let key = path_key(path);
         let anchors_json = serde_json::to_string(anchors).map_err(|e| {
@@ -314,14 +314,14 @@ impl HashStore {
             return Ok(None);
         };
         let pre_anchors = serde_json::from_str::<Vec<String>>(&anchors_json).unwrap_or_default();
-        let pre_checksums = serde_json::from_str::<Vec<u32>>(&checksums_json).unwrap_or_default();
+        let pre_checksums = serde_json::from_str::<Vec<u64>>(&checksums_json).unwrap_or_default();
         Ok(Some(UndoRecord {
             path: key,
             pre_bytes,
             post_bytes,
             pre_anchors,
             pre_checksums,
-            post_hash: post_hash as u32,
+            post_hash: post_hash as u64,
             updated_at,
         }))
     }
@@ -482,5 +482,102 @@ mod tests {
                     .starts_with("hash-store.sqlite.corrupt-")
             });
         assert!(has_quarantine);
+    }
+
+    #[test]
+    fn upgrades_v7_store_to_v8_clearing_legacy_tables() {
+        let dir = TempDir::new().unwrap();
+        let db = dir.path().join("hash-store.sqlite");
+        let file = dir.path().join("legacy.rs");
+        {
+            let conn = Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE snapshots (
+                     path TEXT PRIMARY KEY,
+                     content_hash INTEGER NOT NULL,
+                     anchors_json TEXT NOT NULL,
+                     checksums_json TEXT NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 CREATE TABLE undo_history (
+                     path TEXT PRIMARY KEY,
+                     pre_bytes BLOB NOT NULL,
+                     post_bytes BLOB NOT NULL,
+                     pre_anchors_json TEXT NOT NULL,
+                     pre_checksums_json TEXT NOT NULL,
+                     post_hash INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 INSERT INTO meta (key, value) VALUES ('version', '7');",
+            )
+            .unwrap();
+            let key = path_key(&file);
+            conn.execute(
+                "INSERT INTO snapshots (path, content_hash, anchors_json, checksums_json, updated_at)
+                 VALUES (?1, 12345, '[\"abcde\"]', '[999]', 1)",
+                params![&key],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO undo_history (path, pre_bytes, post_bytes, pre_anchors_json, pre_checksums_json, post_hash, updated_at)
+                 VALUES (?1, X'61', X'62', '[\"abcde\"]', '[999]', 54321, 1)",
+                params![&key],
+            )
+            .unwrap();
+        }
+
+        let upgraded = HashStore::open(dir.path()).unwrap();
+        assert!(upgraded.get_snapshot(&file).unwrap().is_none());
+        assert!(upgraded.get_undo(&file).unwrap().is_none());
+
+        let version: String = upgraded
+            .conn
+            .query_row("SELECT value FROM meta WHERE key = 'version'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(version, "8");
+    }
+
+    #[test]
+    fn roundtrips_high_bit_u64_hashes_losslessly() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("highbit.rs");
+        let high_content = u64::MAX;
+        let high_post = 0xF000_0000_0000_0001u64;
+        let high_lines = vec![1u64 << 63, 0xEF46_DB37_51D8_E999, u64::MAX];
+
+        {
+            let store = HashStore::open(dir.path()).unwrap();
+            store
+                .save_snapshot(
+                    &file,
+                    high_content,
+                    &["aaaaa".into(), "bbbbb".into(), "ccccc".into()],
+                    &high_lines,
+                )
+                .unwrap();
+            store
+                .save_undo(&UndoRecord {
+                    path: path_key(&file),
+                    pre_bytes: b"pre\n".to_vec(),
+                    post_bytes: b"post\n".to_vec(),
+                    pre_anchors: vec!["aaaaa".into()],
+                    pre_checksums: vec![high_post],
+                    post_hash: high_post,
+                    updated_at: now_unix_secs(),
+                })
+                .unwrap();
+        }
+
+        let reopened = HashStore::open(dir.path()).unwrap();
+        let snap = reopened.get_snapshot(&file).unwrap().unwrap();
+        assert_eq!(snap.content_hash, high_content);
+        assert_eq!(snap.checksums, high_lines);
+
+        let undo = reopened.get_undo(&file).unwrap().unwrap();
+        assert_eq!(undo.post_hash, high_post);
+        assert_eq!(undo.pre_checksums, vec![high_post]);
     }
 }

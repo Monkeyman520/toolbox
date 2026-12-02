@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use xxhash_rust::xxh32::xxh32;
+use xxhash_rust::xxh64::xxh64;
 
 use crate::anchor_table::{ANCHOR_COUNT, HASH_PROBE_STRIDE, anchor_at, table_index_of};
 use crate::error::{ErrorCode, HashlineError, HashlineResult};
@@ -23,10 +23,10 @@ pub struct AnchorOwner {
 pub struct FileAnchorState {
     pub path: PathBuf,
     pub anchors: Vec<String>,
-    pub checksums: Vec<u32>,
+    pub checksums: Vec<u64>,
     pub last_used: u64,
     /// Map of 0-based line index -> checksum when that row was last served to the agent.
-    pub served: HashMap<usize, u32>,
+    pub served: HashMap<usize, u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -35,7 +35,9 @@ enum SidecarEvent {
     Allocate {
         path: String,
         anchors: Vec<String>,
-        checksums: Vec<u32>,
+        checksums: Vec<u64>,
+        #[serde(default)]
+        hash_bits: Option<u8>,
     },
     Free {
         path: String,
@@ -82,7 +84,7 @@ impl AnchorRegistry {
         let sidecar_path = sessions_dir.join(format!("{safe_name}.registry.jsonl"));
 
         let seed_input = format!("{session_key}:{}", std::process::id());
-        let cursor = (xxh32(seed_input.as_bytes(), 0x9E37_79B1) as usize) % ANCHOR_COUNT;
+        let cursor = (xxh64(seed_input.as_bytes(), 0x9E37_79B1_85EB_CA87) as usize) % ANCHOR_COUNT;
 
         let mut reg = Self {
             session_key,
@@ -131,8 +133,9 @@ impl AnchorRegistry {
                     path,
                     anchors,
                     checksums,
+                    hash_bits,
                 } => {
-                    if anchors.len() != checksums.len() {
+                    if hash_bits != Some(64) || anchors.len() != checksums.len() {
                         continue;
                     }
                     let pb = PathBuf::from(path);
@@ -340,7 +343,7 @@ impl AnchorRegistry {
         store: &HashStore,
         path: &Path,
         lines: &[String],
-        content_hash: u32,
+        content_hash: u64,
     ) -> HashlineResult<(Vec<String>, Vec<PathBuf>)> {
         if lines.len() > ANCHOR_COUNT {
             return Err(HashlineError::new(
@@ -349,7 +352,7 @@ impl AnchorRegistry {
             ));
         }
         let key = path_key(path);
-        let checksums: Vec<u32> = lines.iter().map(|l| line_checksum(l)).collect();
+        let checksums: Vec<u64> = lines.iter().map(|l| line_checksum(l)).collect();
         let mut reclaimed = Vec::new();
 
         if let Some(existing) = self.files.get_mut(&key)
@@ -362,7 +365,7 @@ impl AnchorRegistry {
 
         // Preserve any already-owned anchors for matching prefix/suffix lines if file drifted on disk.
         let prev_state = self.files.remove(&key);
-        let mut prev_served_by_anchor: HashMap<String, u32> = HashMap::new();
+        let mut prev_served_by_anchor: HashMap<String, u64> = HashMap::new();
         if let Some(prev) = &prev_state {
             for (idx, a) in prev.anchors.iter().enumerate() {
                 if let Some(&cs) = prev.served.get(&idx) {
@@ -436,13 +439,14 @@ impl AnchorRegistry {
                     path: path.to_string_lossy().into_owned(),
                     anchors: snap.anchors.clone(),
                     checksums: snap.checksums,
+                    hash_bits: Some(64),
                 });
                 return Ok((snap.anchors, reclaimed));
             }
         }
 
         let mut new_anchors: Vec<Option<String>> = vec![None; lines.len()];
-        let mut new_served: HashMap<usize, u32> = HashMap::new();
+        let mut new_served: HashMap<usize, u64> = HashMap::new();
 
         // Positional prefix/suffix survival if this file previously had anchors in this session.
         if let Some(prev) = prev_state {
@@ -529,6 +533,7 @@ impl AnchorRegistry {
             path: path.to_string_lossy().into_owned(),
             anchors: finalized.clone(),
             checksums,
+            hash_bits: Some(64),
         });
 
         Ok((finalized, reclaimed))
@@ -544,7 +549,7 @@ impl AnchorRegistry {
         store: &HashStore,
         path: &Path,
         new_lines: &[String],
-        new_content_hash: u32,
+        new_content_hash: u64,
         spans: &[(usize, usize, usize)],
     ) -> HashlineResult<(Vec<String>, Vec<PathBuf>)> {
         if new_lines.len() > ANCHOR_COUNT {
@@ -555,13 +560,13 @@ impl AnchorRegistry {
         }
 
         let key = path_key(path);
-        let new_checksums: Vec<u32> = new_lines.iter().map(|l| line_checksum(l)).collect();
+        let new_checksums: Vec<u64> = new_lines.iter().map(|l| line_checksum(l)).collect();
         let mut reclaimed = Vec::new();
 
         let prev = self.files.remove(&key);
         let mut prev_anchors = Vec::new();
         let mut prev_checksums = Vec::new();
-        let mut prev_served: HashMap<usize, u32> = HashMap::new();
+        let mut prev_served: HashMap<usize, u64> = HashMap::new();
 
         if let Some(p) = prev {
             for a in &p.anchors {
@@ -579,7 +584,7 @@ impl AnchorRegistry {
         }
 
         let mut planned: Vec<Option<String>> = vec![None; new_lines.len()];
-        let mut new_served: HashMap<usize, u32> = HashMap::new();
+        let mut new_served: HashMap<usize, u64> = HashMap::new();
 
         let mut old_cursor = 0usize;
         let mut new_cursor = 0usize;
@@ -692,6 +697,7 @@ impl AnchorRegistry {
             path: path.to_string_lossy().into_owned(),
             anchors: finalized.clone(),
             checksums: new_checksums,
+            hash_bits: Some(64),
         });
 
         Ok((finalized, reclaimed))
@@ -704,12 +710,12 @@ impl AnchorRegistry {
         store: &HashStore,
         path: &Path,
         lines: &[String],
-        content_hash: u32,
+        content_hash: u64,
         preferred_anchors: &[String],
     ) -> HashlineResult<(Vec<String>, Vec<PathBuf>)> {
         let key = path_key(path);
         self.free_path_in_memory(path);
-        let checksums: Vec<u32> = lines.iter().map(|l| line_checksum(l)).collect();
+        let checksums: Vec<u64> = lines.iter().map(|l| line_checksum(l)).collect();
         let mut reclaimed = Vec::new();
         let mut finalized = Vec::with_capacity(lines.len());
 
@@ -761,6 +767,7 @@ impl AnchorRegistry {
             path: path.to_string_lossy().into_owned(),
             anchors: finalized.clone(),
             checksums,
+            hash_bits: Some(64),
         });
 
         Ok((finalized, reclaimed))
@@ -781,7 +788,7 @@ impl AnchorRegistry {
         &self,
         path: &Path,
         line_idx: usize,
-        current_checksum: u32,
+        current_checksum: u64,
     ) -> bool {
         let key = path_key(path);
         self.files
@@ -862,5 +869,44 @@ mod tests {
         assert_ne!(a2[1], a1[1]);
         assert_ne!(a2[2], a1[1]);
         assert!(reg.resolve_anchor(&a1[1]).is_none());
+    }
+
+    #[test]
+    fn ignores_legacy_unversioned_sidecar_and_replays_v64_sidecar() {
+        let dir = TempDir::new().unwrap();
+        let store = HashStore::open(dir.path()).unwrap();
+        let file = dir.path().join("sidecar.txt");
+        let lines = vec!["alpha".to_string(), "beta".to_string()];
+
+        // Seed a legacy unversioned 32-bit sidecar entry (missing `hash_bits`).
+        let sessions = dir.path().join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        let legacy_anchor_0 = anchor_at(0).unwrap();
+        let legacy_anchor_1 = anchor_at(1).unwrap();
+        let legacy_line = serde_json::json!({
+            "op": "allocate",
+            "path": file.to_string_lossy(),
+            "anchors": [legacy_anchor_0, legacy_anchor_1],
+            "checksums": [12345u32, 67890u32],
+        });
+        fs::write(
+            sessions.join("legacy-sess.registry.jsonl"),
+            format!("{legacy_line}\n"),
+        )
+        .unwrap();
+
+        let mut reg1 = AnchorRegistry::new(dir.path(), "legacy-sess").unwrap();
+        // Legacy unversioned entry MUST be ignored.
+        assert!(reg1.file_state(&file).is_none());
+        assert!(reg1.resolve_anchor(legacy_anchor_0).is_none());
+
+        // New allocation writes `hash_bits: 64` and replays cleanly on a new registry instance.
+        let (anchors, _) = reg1
+            .ensure_file_anchors(&store, &file, &lines, 0xABCD_EF01_2345_6789)
+            .unwrap();
+        let reg2 = AnchorRegistry::new(dir.path(), "legacy-sess").unwrap();
+        assert_eq!(reg2.resolve_anchor(&anchors[0]).unwrap().line_idx, 0);
+        assert_eq!(reg2.resolve_anchor(&anchors[1]).unwrap().line_idx, 1);
+        assert!(reg2.is_line_served_with_checksum(&file, 0, line_checksum("alpha")));
     }
 }

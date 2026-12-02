@@ -1,7 +1,7 @@
-use xxhash_rust::xxh32::xxh32;
+use xxhash_rust::xxh64::xxh64;
 
 pub const LINE_HASH_WINDOW_BYTES: usize = 500;
-const XXH32_SEED: u32 = 0;
+const XXH64_SEED: u64 = 0;
 
 /// Canonicalize a line for checksum calculation:
 /// strip `\r` characters and trim trailing horizontal whitespace.
@@ -23,15 +23,15 @@ pub fn hash_source(line: &str) -> String {
     canon[..end].to_string()
 }
 
-/// Compute xxHash32 checksum of a single line (canonicalized, first 500 bytes).
-pub fn line_checksum(line: &str) -> u32 {
+/// Compute xxHash64 checksum of a single line (canonicalized, first 500 bytes).
+pub fn line_checksum(line: &str) -> u64 {
     let src = hash_source(line);
-    xxh32(src.as_bytes(), XXH32_SEED)
+    xxh64(src.as_bytes(), XXH64_SEED)
 }
 
-/// Compute xxHash32 checksum of arbitrary byte content.
-pub fn content_checksum(bytes: &[u8]) -> u32 {
-    xxh32(bytes, XXH32_SEED)
+/// Compute xxHash64 checksum of arbitrary byte content.
+pub fn content_checksum(bytes: &[u8]) -> u64 {
+    xxh64(bytes, XXH64_SEED)
 }
 
 #[cfg(test)]
@@ -53,5 +53,19 @@ mod tests {
         let a = format!("{prefix}111");
         let b = format!("{prefix}222");
         assert_eq!(line_checksum(&a), line_checksum(&b));
+    }
+
+    #[test]
+    fn produces_known_64bit_xxh64_digests_and_respects_utf8_boundary() {
+        // Known xxHash64(b"", seed=0) = 0xEF46_DB37_51D8_E999 (> u32::MAX and > i64::MAX).
+        assert_eq!(content_checksum(b""), 0xEF46_DB37_51D8_E999);
+        assert_eq!(line_checksum(""), 0xEF46_DB37_51D8_E999);
+
+        // Multi-byte UTF-8 line crossing byte 500 truncates safely on a char boundary.
+        let cjk = "汉".repeat(200); // 600 bytes (3 bytes/char)
+        let src = hash_source(&cjk);
+        assert!(src.len() <= LINE_HASH_WINDOW_BYTES);
+        assert_eq!(src.len(), 498); // floor(500 / 3) * 3
+        assert_eq!(line_checksum(&cjk), content_checksum(src.as_bytes()));
     }
 }
