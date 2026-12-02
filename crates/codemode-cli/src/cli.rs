@@ -56,6 +56,10 @@ pub struct ExecArgs {
     #[arg(long)]
     pub max_output_tokens: Option<usize>,
 
+    /// Optional JSON file path for persisting `store()` / `load()` state across runs (overrides CODEMODE_STORE_FILE)
+    #[arg(long)]
+    pub store_file: Option<PathBuf>,
+
     /// Print execution result as structured JSON
     #[arg(long, default_value_t = false)]
     pub json: bool,
@@ -86,6 +90,14 @@ pub struct McpArgs {
     /// Optional file path for diagnostic logs (stdout is strictly reserved for MCP JSON-RPC)
     #[arg(long)]
     pub log_file: Option<PathBuf>,
+
+    /// Optional JSON file path for persisting `store()` / `load()` state (overrides CODEMODE_STORE_FILE)
+    #[arg(long)]
+    pub store_file: Option<PathBuf>,
+
+    /// Maximum concurrent script executions (overrides CODEMODE_MAX_CONCURRENT, default: 4)
+    #[arg(long)]
+    pub max_concurrent: Option<usize>,
 }
 
 #[derive(Debug, Clone, Args)]

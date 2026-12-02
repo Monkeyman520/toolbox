@@ -28,6 +28,7 @@ oxc_transformer = "0.152.0"
 rquickjs = { version = "0.15.0", features = ["futures", "parallel"] }
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

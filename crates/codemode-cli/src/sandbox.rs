@@ -10,6 +10,7 @@ use rquickjs::prelude::Func;
 use rquickjs::promise::PromiseState;
 use rquickjs::{CatchResultExt, Coerced, Context, Function, Promise, Runtime, Value};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 use crate::host_tools::{
@@ -18,7 +19,9 @@ use crate::host_tools::{
 use crate::options::{
     BudgetCeilings, ExecutionBudgets, parse_script_options, truncate_head_tail_and_spill,
 };
+pub use crate::shell::CancelToken;
 use crate::shell::{self, BashArgs};
+use crate::store::{StoreBackend, StoreSession};
 use crate::transpile::{LineMap, transpile_script};
 
 pub const MAX_VM_OUTPUT_CHARS: usize = 16 * 1024 * 1024;
@@ -31,8 +34,19 @@ const MICROTASK_BATCH_SIZE: usize = 64;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum OutputBlock {
-    Text { text: String },
-    Image { data: String, mime_type: String },
+    Text {
+        text: String,
+    },
+    Image {
+        data: String,
+        mime_type: String,
+        #[serde(default)]
+        byte_length: usize,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        saved_path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        save_error: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -107,7 +121,8 @@ pub struct ExecuteRequest {
     pub explicit_timeout_ms: Option<u64>,
     pub explicit_max_output_tokens: Option<usize>,
     pub ceilings: BudgetCeilings,
-    pub cancel: Option<Arc<AtomicBool>>,
+    pub cancel: Option<CancelToken>,
+    pub store: Option<Arc<StoreBackend>>,
 }
 
 #[derive(Debug, Default)]
@@ -196,6 +211,7 @@ enum WaitEvent {
 struct SandboxState {
     host_ctx: Arc<HostContext>,
     collector: Arc<Mutex<Collector>>,
+    store_session: Arc<Mutex<StoreSession>>,
     ledger: Arc<Mutex<CallLedger>>,
     pending_calls: Arc<AtomicUsize>,
     next_call_id: Arc<AtomicU64>,
@@ -204,8 +220,9 @@ struct SandboxState {
     cap_exceeded: Arc<Mutex<Option<String>>>,
     timed_out: Arc<AtomicBool>,
     aborted: Arc<AtomicBool>,
-    exec_cancel: Arc<AtomicBool>,
-    external_cancel: Option<Arc<AtomicBool>>,
+    exec_cancel: CancelToken,
+    external_cancel: Option<CancelToken>,
+    spawned_tasks: Arc<Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     deadline: Instant,
     tokio_handle: tokio::runtime::Handle,
     completion_tx: mpsc::UnboundedSender<HostCompletion>,
@@ -217,7 +234,7 @@ impl SandboxState {
             || self
                 .external_cancel
                 .as_ref()
-                .is_some_and(|flag| flag.load(Ordering::SeqCst))
+                .is_some_and(CancelToken::is_cancelled)
     }
 
     fn latch_cap_exceeded(&self, message: String) {
@@ -318,8 +335,8 @@ impl SandboxState {
         }
 
         match handle_emit_image(&self.host_ctx, payload_json) {
-            Ok((data, mime_type)) => {
-                let added_chars = data.chars().count();
+            Ok(img) => {
+                let added_chars = img.data.chars().count();
                 let mut guard = self.collector.lock().expect("collector lock poisoned");
                 if guard.locked {
                     return cap_envelope();
@@ -334,12 +351,17 @@ impl SandboxState {
                     return cap_envelope();
                 }
                 guard.total_chars = new_chars;
-                guard
-                    .explicit_blocks
-                    .push(OutputBlock::Image { data, mime_type });
+                guard.explicit_blocks.push(OutputBlock::Image {
+                    data: img.data,
+                    mime_type: img.mime_type,
+                    byte_length: img.byte_length,
+                    saved_path: img.saved_path,
+                    save_error: img.save_error,
+                });
                 ok_envelope(true)
             }
-            Err(err) => err_envelope(err),
+            Err(ImageEmitError::TypeError(msg)) => typed_err_envelope("TypeError", msg),
+            Err(ImageEmitError::Error(msg)) => err_envelope(msg),
         }
     }
 }
@@ -352,11 +374,7 @@ pub async fn execute(ctx: HostContext, req: ExecuteRequest) -> ExecutionResult {
         req.explicit_max_output_tokens,
     );
 
-    if req
-        .cancel
-        .as_ref()
-        .is_some_and(|flag| flag.load(Ordering::SeqCst))
-    {
+    if req.cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
         return build_early_failure(
             started,
             default_budgets,
@@ -407,6 +425,26 @@ pub async fn execute(ctx: HostContext, req: ExecuteRequest) -> ExecutionResult {
         }
     };
 
+    let store_backend = req.store;
+    let store_session = match &store_backend {
+        Some(backend) => match backend.snapshot() {
+            Ok(session) => session,
+            Err(err) => {
+                return build_early_failure(
+                    started,
+                    budgets,
+                    StructuredError {
+                        kind: ErrorKind::Sandbox,
+                        name: None,
+                        message: err.to_string(),
+                        stack: None,
+                    },
+                );
+            }
+        },
+        None => StoreSession::empty(),
+    };
+
     let tokio_handle = tokio::runtime::Handle::current();
     let cancel = req.cancel;
 
@@ -417,6 +455,8 @@ pub async fn execute(ctx: HostContext, req: ExecuteRequest) -> ExecutionResult {
             transpiled.line_map,
             budgets,
             cancel,
+            store_backend,
+            store_session,
             started,
             tokio_handle,
         )
@@ -459,12 +499,34 @@ fn build_early_failure(
     }
 }
 
+/// Constructs a standardized timeout [`ExecutionResult`] (e.g., when concurrency queue wait
+/// exceeds the request's `timeout_ms` deadline before QuickJS is launched).
+pub fn build_timeout_result(
+    started: Instant,
+    budgets: ExecutionBudgets,
+    message: String,
+) -> ExecutionResult {
+    build_early_failure(
+        started,
+        budgets,
+        StructuredError {
+            kind: ErrorKind::Timeout,
+            name: None,
+            message,
+            stack: None,
+        },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_in_quickjs_blocking(
     host_ctx: HostContext,
     js_code: String,
     line_map: LineMap,
     budgets: ExecutionBudgets,
-    external_cancel: Option<Arc<AtomicBool>>,
+    external_cancel: Option<CancelToken>,
+    store_backend: Option<Arc<StoreBackend>>,
+    store_session: StoreSession,
     started: Instant,
     tokio_handle: tokio::runtime::Handle,
 ) -> ExecutionResult {
@@ -491,7 +553,9 @@ fn run_in_quickjs_blocking(
     let cap_flag = Arc::new(AtomicBool::new(false));
     let timed_out = Arc::new(AtomicBool::new(false));
     let aborted = Arc::new(AtomicBool::new(false));
-    let exec_cancel = Arc::new(AtomicBool::new(false));
+    let exec_cancel = external_cancel
+        .as_ref()
+        .map_or_else(CancelToken::new, CancelToken::child_token);
 
     let ih_exited = Arc::clone(&exited);
     let ih_cap = Arc::clone(&cap_flag);
@@ -504,7 +568,7 @@ fn run_in_quickjs_blocking(
         }
         if ih_ext_cancel
             .as_ref()
-            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+            .is_some_and(CancelToken::is_cancelled)
         {
             ih_aborted.store(true, Ordering::SeqCst);
             return true;
@@ -537,6 +601,7 @@ fn run_in_quickjs_blocking(
     let state = Arc::new(SandboxState {
         host_ctx: Arc::new(host_ctx),
         collector: Arc::new(Mutex::new(Collector::default())),
+        store_session: Arc::new(Mutex::new(store_session)),
         ledger: Arc::new(Mutex::new(CallLedger::default())),
         pending_calls: Arc::new(AtomicUsize::new(0)),
         next_call_id: Arc::new(AtomicU64::new(1)),
@@ -545,8 +610,9 @@ fn run_in_quickjs_blocking(
         cap_exceeded: Arc::new(Mutex::new(None)),
         timed_out: Arc::clone(&timed_out),
         aborted: Arc::clone(&aborted),
-        exec_cancel: Arc::clone(&exec_cancel),
-        external_cancel: external_cancel.clone(),
+        exec_cancel,
+        external_cancel,
+        spawned_tasks: Arc::new(Mutex::new(Vec::new())),
         deadline,
         tokio_handle: tokio_handle.clone(),
         completion_tx,
@@ -594,20 +660,46 @@ fn run_in_quickjs_blocking(
         )
     });
 
-    // Signal any in-flight host calls (e.g., bash child processes) to terminate and finalize ledger.
-    state.exec_cancel.store(true, Ordering::SeqCst);
+    // Immediately cancel all in-flight host calls (e.g., unawaited bash child processes),
+    // finalize the nested call ledger, and await full task/process-tree reaping before returning.
+    state.exec_cancel.cancel();
     let calls = state
         .ledger
         .lock()
         .expect("ledger lock poisoned")
         .finalize_all();
 
+    let handles = {
+        let mut tasks = state
+            .spawned_tasks
+            .lock()
+            .expect("spawned_tasks lock poisoned");
+        std::mem::take(&mut *tasks)
+    };
+    if !handles.is_empty() {
+        tokio_handle.block_on(async move {
+            let abort_handles: Vec<_> = handles.iter().map(|h| h.abort_handle()).collect();
+            if tokio::time::timeout(Duration::from_secs(3), async move {
+                for h in handles {
+                    let _ = h.await;
+                }
+            })
+            .await
+            .is_err()
+            {
+                for ah in abort_handles {
+                    ah.abort();
+                }
+            }
+        });
+    }
+
     let (mut blocks, console_lines) = {
         let guard = state.collector.lock().expect("collector lock poisoned");
         (guard.explicit_blocks.clone(), guard.console_lines.clone())
     };
 
-    let (ok, error) = match outcome {
+    let (mut ok, mut error) = match outcome {
         Ok(Some(ret_text)) => {
             blocks.push(OutputBlock::Text { text: ret_text });
             (true, None)
@@ -615,6 +707,34 @@ fn run_in_quickjs_blocking(
         Ok(None) => (true, None),
         Err(err) => (false, Some(err)),
     };
+
+    if ok && let Some(ref backend) = store_backend {
+        let staged = std::mem::replace(
+            &mut *state
+                .store_session
+                .lock()
+                .expect("store_session lock poisoned"),
+            StoreSession::empty(),
+        );
+        if let Err(err) = backend.commit(staged.into_writes()) {
+            ok = false;
+            error = Some(if err.is_range_error() {
+                StructuredError {
+                    kind: ErrorKind::Script,
+                    name: Some("RangeError".to_string()),
+                    message: err.to_string(),
+                    stack: None,
+                }
+            } else {
+                StructuredError {
+                    kind: ErrorKind::Sandbox,
+                    name: None,
+                    message: err.to_string(),
+                    stack: None,
+                }
+            });
+        }
+    }
 
     let wall_time_ms = started.elapsed().as_millis() as u64;
     assemble_execution_result(
@@ -785,16 +905,13 @@ fn drive_promise_loop<'js>(
 async fn wait_for_host_event(
     completion_rx: &mut mpsc::UnboundedReceiver<HostCompletion>,
     deadline: Instant,
-    cancel: Option<Arc<AtomicBool>>,
+    cancel: Option<CancelToken>,
 ) -> WaitEvent {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return WaitEvent::Timeout;
     }
-    if cancel
-        .as_ref()
-        .is_some_and(|flag| flag.load(Ordering::SeqCst))
-    {
+    if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
         return WaitEvent::Cancelled;
     }
 
@@ -815,14 +932,12 @@ async fn wait_for_host_event(
     }
 }
 
-async fn wait_for_cancel(cancel: Option<Arc<AtomicBool>>) {
-    let Some(flag) = cancel else {
+async fn wait_for_cancel(cancel: Option<CancelToken>) {
+    let Some(token) = cancel else {
         std::future::pending::<()>().await;
         return;
     };
-    while !flag.load(Ordering::SeqCst) {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    token.cancelled().await;
 }
 
 fn check_latched_termination(
@@ -939,7 +1054,7 @@ fn install_host_bridge<'js>(
         invoke_state.pending_calls.fetch_add(1, Ordering::SeqCst);
 
         let task_state = Arc::clone(&invoke_state);
-        invoke_state.tokio_handle.spawn(async move {
+        let handle = invoke_state.tokio_handle.spawn(async move {
             let (envelope, status) = dispatch_host_tool(&task_state, &tool_name, args_json).await;
             task_state
                 .ledger
@@ -954,6 +1069,14 @@ fn install_host_bridge<'js>(
                 task_state.pending_calls.fetch_sub(1, Ordering::SeqCst);
             }
         });
+        {
+            let mut tasks = invoke_state
+                .spawned_tasks
+                .lock()
+                .expect("spawned_tasks lock poisoned");
+            tasks.retain(|h| !h.is_finished());
+            tasks.push(handle);
+        }
 
         call_id as f64
     });
@@ -981,11 +1104,46 @@ fn install_host_bridge<'js>(
         col.locked = true;
     });
 
+    let store_get_state = Arc::clone(&state);
+    let host_store_get = Func::from(move |key: String| -> String {
+        let guard = store_get_state
+            .store_session
+            .lock()
+            .expect("store_session lock poisoned");
+        ok_envelope(guard.get(&key).map(ToOwned::to_owned))
+    });
+
+    let store_set_state = Arc::clone(&state);
+    let host_store_set = Func::from(move |key: String, value_json: String| -> String {
+        let mut guard = store_set_state
+            .store_session
+            .lock()
+            .expect("store_session lock poisoned");
+        match guard.set(key, value_json) {
+            Ok(()) => ok_envelope(true),
+            Err(err) if err.is_range_error() => typed_err_envelope("RangeError", err.to_string()),
+            Err(err) => err_envelope(err.to_string()),
+        }
+    });
+
+    let store_delete_state = Arc::clone(&state);
+    let host_store_delete = Func::from(move |key: String| -> String {
+        let mut guard = store_delete_state
+            .store_session
+            .lock()
+            .expect("store_session lock poisoned");
+        guard.delete(&key);
+        ok_envelope(true)
+    });
+
     globals.set("__cm_invoke", host_invoke)?;
     globals.set("__cm_text", host_emit_text)?;
     globals.set("__cm_image", host_emit_image)?;
     globals.set("__cm_console", host_console)?;
     globals.set("__cm_exit", host_exit)?;
+    globals.set("__cm_store_get", host_store_get)?;
+    globals.set("__cm_store_set", host_store_set)?;
+    globals.set("__cm_store_delete", host_store_delete)?;
 
     let bootstrap = r#"
 (() => {
@@ -996,17 +1154,24 @@ fn install_host_bridge<'js>(
   const _image = globalThis.__cm_image;
   const _console = globalThis.__cm_console;
   const _exit = globalThis.__cm_exit;
+  const _storeGet = globalThis.__cm_store_get;
+  const _storeSet = globalThis.__cm_store_set;
+  const _storeDelete = globalThis.__cm_store_delete;
 
   delete globalThis.__cm_invoke;
   delete globalThis.__cm_text;
   delete globalThis.__cm_image;
   delete globalThis.__cm_console;
   delete globalThis.__cm_exit;
+  delete globalThis.__cm_store_get;
+  delete globalThis.__cm_store_set;
+  delete globalThis.__cm_store_delete;
 
   // Capture intrinsic closures before exposing anything or locking down globals.
   const _Object = Object;
   const _Error = Error;
   const _TypeError = TypeError;
+  const _RangeError = RangeError;
   const _Promise = Promise;
   const _Proxy = Proxy;
   const _Reflect = Reflect;
@@ -1062,7 +1227,14 @@ fn install_host_bridge<'js>(
       abortNow();
     }
     if (!parsed.ok) {
-      throw new _Error(parsed.error || "host tool error");
+      const msg = parsed.error || "host tool error";
+      if (parsed.errorType === "TypeError") {
+        throw new _TypeError(msg);
+      }
+      if (parsed.errorType === "RangeError") {
+        throw new _RangeError(msg);
+      }
+      throw new _Error(msg);
     }
     return parsed.value;
   }
@@ -1221,6 +1393,40 @@ fn install_host_bridge<'js>(
   globalThis.exit = () => {
     _exit();
     abortNow();
+  };
+
+  globalThis.load = (key) => {
+    if (typeof key !== "string") {
+      throw new _TypeError("load(key) requires a string key");
+    }
+    const jsonStr = unwrap(_storeGet(key));
+    if (jsonStr === null || jsonStr === undefined) {
+      return undefined;
+    }
+    return _jsonParse(jsonStr);
+  };
+
+  globalThis.store = (key, value) => {
+    if (typeof key !== "string") {
+      throw new _TypeError("store(key, value) requires a string key");
+    }
+    if (value === undefined) {
+      unwrap(_storeDelete(key));
+      return;
+    }
+    let jsonStr;
+    try {
+      jsonStr = _jsonStringify(value);
+    } catch (err) {
+      const msg = err && typeof err.message === "string" ? err.message : _String(err);
+      throw new _TypeError(`store(${_jsonStringify(key)}, value) value is not JSON-serializable: ${msg}`);
+    }
+    if (jsonStr === undefined) {
+      throw new _TypeError(
+        `store(${_jsonStringify(key)}, value) cannot store non-JSON value (${typeof value}); pass undefined explicitly to delete a key`
+      );
+    }
+    unwrap(_storeSet(key, jsonStr));
   };
 
   const emitConsole = (prefix, args) => {
@@ -1410,7 +1616,7 @@ async fn dispatch_host_tool(
     tool_name: &str,
     args_json: String,
 ) -> (String, CallStatus) {
-    if state.exec_cancel.load(Ordering::SeqCst) || state.is_cancelled() {
+    if state.exec_cancel.is_cancelled() || state.is_cancelled() {
         return (
             err_envelope("tool call cancelled".to_string()),
             CallStatus::Cancelled,
@@ -1492,26 +1698,12 @@ async fn dispatch_host_tool(
                         .unwrap_or(state.host_ctx.default_bash_timeout_ms);
                     args.timeout_ms = Some(requested.min(remaining_ms).max(1));
 
-                    let combined_cancel = Arc::new(AtomicBool::new(false));
-                    let c_watch = Arc::clone(&combined_cancel);
-                    let exec_c = Arc::clone(&state.exec_cancel);
-                    let ext_c = state.external_cancel.clone();
-                    let watcher = tokio::spawn(async move {
-                        loop {
-                            if exec_c.load(Ordering::SeqCst)
-                                || ext_c.as_ref().is_some_and(|f| f.load(Ordering::SeqCst))
-                            {
-                                c_watch.store(true, Ordering::SeqCst);
-                                break;
-                            }
-                            tokio::time::sleep(Duration::from_millis(10)).await;
-                        }
-                    });
-
-                    let res =
-                        shell::run_bash_with_cancel(&state.host_ctx, args, Some(combined_cancel))
-                            .await;
-                    watcher.abort();
+                    let res = shell::run_bash_with_cancel(
+                        &state.host_ctx,
+                        args,
+                        Some(state.exec_cancel.clone()),
+                    )
+                    .await;
 
                     match res {
                         Ok(val) => (ok_envelope(val), CallStatus::Ok),
@@ -1695,41 +1887,86 @@ fn format_structured_error(err: &StructuredError) -> String {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ImageEmitPayload {
+    #[serde(default)]
     input: serde_json::Value,
-    mime_type: Option<String>,
+    mime_type: Option<serde_json::Value>,
 }
 
 fn handle_emit_image(
     host_ctx: &HostContext,
     payload_json: &str,
-) -> Result<(String, String), String> {
-    let payload: ImageEmitPayload =
-        serde_json::from_str(payload_json).map_err(|e| format!("invalid image() args: {e}"))?;
+) -> Result<EmittedImage, ImageEmitError> {
+    let payload: ImageEmitPayload = serde_json::from_str(payload_json)
+        .map_err(|e| ImageEmitError::TypeError(format!("invalid image() arguments: {e}")))?;
+
+    let bytes = extract_image_bytes(host_ctx, payload)?;
+    let mime_type = host_tools::detect_image_mime(&bytes).ok_or_else(|| {
+        ImageEmitError::TypeError(
+            "unsupported or invalid image data: magic bytes must match PNG, JPEG, GIF, or WebP"
+                .to_string(),
+        )
+    })?;
+
+    let byte_length = bytes.len();
+    let canonical_b64 = BASE64_STANDARD.encode(&bytes);
+    let (saved_path, save_error) =
+        match spill_image_dedup_in(&std::env::temp_dir(), &bytes, mime_type) {
+            Ok(path) => (Some(path), None),
+            Err(err) => (None, Some(err)),
+        };
+
+    Ok(EmittedImage {
+        data: canonical_b64,
+        mime_type: mime_type.to_string(),
+        byte_length,
+        saved_path,
+        save_error,
+    })
+}
+
+struct EmittedImage {
+    data: String,
+    mime_type: String,
+    byte_length: usize,
+    saved_path: Option<String>,
+    save_error: Option<String>,
+}
+
+enum ImageEmitError {
+    TypeError(String),
+    Error(String),
+}
+
+fn extract_image_bytes(
+    host_ctx: &HostContext,
+    payload: ImageEmitPayload,
+) -> Result<Vec<u8>, ImageEmitError> {
+    if let Some(ref mt) = payload.mime_type
+        && !mt.is_string()
+        && !mt.is_null()
+    {
+        return Err(ImageEmitError::TypeError(
+            "image() second argument `mimeType` must be a string".to_string(),
+        ));
+    }
+    let explicit_mime_arg = payload
+        .mime_type
+        .as_ref()
+        .and_then(serde_json::Value::as_str);
 
     match payload.input {
-        serde_json::Value::Object(map) => {
-            let data = map
-                .get("data_base64")
-                .or_else(|| map.get("data"))
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| "image() object requires `data_base64` string".to_string())?;
-            let mime = payload
-                .mime_type
-                .or_else(|| {
-                    map.get("mime_type")
-                        .or_else(|| map.get("mimeType"))
-                        .and_then(serde_json::Value::as_str)
-                        .map(ToOwned::to_owned)
-                })
-                .ok_or_else(|| "image() object requires `mime_type`".to_string())?;
-            Ok((data.to_string(), mime))
-        }
         serde_json::Value::String(s) => {
-            if let Some(mime) = payload.mime_type {
-                BASE64_STANDARD
-                    .decode(&s)
-                    .map_err(|e| format!("invalid base64 image payload: {e}"))?;
-                return Ok((s, mime));
+            let trimmed = s.trim();
+            if is_remote_http_url(trimmed) {
+                return Err(ImageEmitError::TypeError(
+                    "image() does not allow remote http:// or https:// URLs; pass a base64 data: URI, image block, or local file path".to_string(),
+                ));
+            }
+            if starts_with_ignore_ascii_case(trimmed, "data:") {
+                return decode_data_uri(trimmed);
+            }
+            if explicit_mime_arg.is_some() {
+                return decode_strict_base64(&s);
             }
 
             let read = host_tools::read_file(
@@ -1739,24 +1976,190 @@ fn handle_emit_image(
                     offset: None,
                     limit: None,
                 },
-            )
-            .map_err(|e| e.to_string())?;
-
+            );
             match read {
-                ReadOutput::Image {
-                    data_base64,
-                    mime_type,
-                    ..
-                } => Ok((data_base64, mime_type)),
-                ReadOutput::Text { .. } => Err(format!(
-                    "file `{s}` is not a recognized image (png/jpeg/gif/webp)"
-                )),
+                Ok(ReadOutput::Image { data_base64, .. }) => decode_strict_base64(&data_base64),
+                Ok(ReadOutput::Text { .. }) | Err(HostToolError::InvalidUtf8(_)) => {
+                    Err(ImageEmitError::TypeError(format!(
+                        "file `{s}` is not a recognized image (PNG, JPEG, GIF, WebP)"
+                    )))
+                }
+                Err(err) => Err(ImageEmitError::Error(err.to_string())),
             }
         }
-        _ => Err(
-            "image() expects a file path, ReadResult image object, or (base64, mimeType)"
-                .to_string(),
-        ),
+        serde_json::Value::Object(map) => {
+            if let Some(url_val) = map.get("image_url") {
+                let url = url_val.as_str().ok_or_else(|| {
+                    ImageEmitError::TypeError("image() `image_url` must be a string".to_string())
+                })?;
+                let trimmed = url.trim();
+                if is_remote_http_url(trimmed) {
+                    return Err(ImageEmitError::TypeError(
+                        "image() does not allow remote http:// or https:// URLs in `image_url`"
+                            .to_string(),
+                    ));
+                }
+                if !starts_with_ignore_ascii_case(trimmed, "data:") {
+                    return Err(ImageEmitError::TypeError(
+                        "image() `image_url` must be a base64 data: URI".to_string(),
+                    ));
+                }
+                return decode_data_uri(trimmed);
+            }
+
+            if let Some(ty) = map.get("type") {
+                if ty.as_str() != Some("image") {
+                    return Err(ImageEmitError::TypeError(
+                        "image() MCP block requires `type: \"image\"`".to_string(),
+                    ));
+                }
+                let data = map
+                    .get("data")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| {
+                        ImageEmitError::TypeError(
+                            "image() MCP block requires a string `data` field".to_string(),
+                        )
+                    })?;
+                return decode_strict_base64(data);
+            }
+
+            if let Some(kind) = map.get("kind")
+                && kind.as_str() != Some("image")
+            {
+                return Err(ImageEmitError::TypeError(
+                    "image() ReadResult object requires `kind: \"image\"`".to_string(),
+                ));
+            }
+
+            if let Some(data_b64) = map.get("data_base64") {
+                let data = data_b64.as_str().ok_or_else(|| {
+                    ImageEmitError::TypeError(
+                        "image() object requires a string `data_base64` field".to_string(),
+                    )
+                })?;
+                return decode_strict_base64(data);
+            }
+
+            Err(ImageEmitError::TypeError(
+                "image() expects a data: URI, { image_url }, { type: \"image\", data, mimeType }, ReadResult image object, local file path, or (base64, mimeType)".to_string(),
+            ))
+        }
+        _ => Err(ImageEmitError::TypeError(
+            "image() expects a data: URI, { image_url }, { type: \"image\", data, mimeType }, ReadResult image object, local file path, or (base64, mimeType)".to_string(),
+        )),
+    }
+}
+
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len()
+        && s.is_char_boundary(prefix.len())
+        && s[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+fn is_remote_http_url(s: &str) -> bool {
+    starts_with_ignore_ascii_case(s, "http://") || starts_with_ignore_ascii_case(s, "https://")
+}
+
+fn decode_data_uri(uri: &str) -> Result<Vec<u8>, ImageEmitError> {
+    let rest = &uri[5..]; // strip "data:"
+    let (header, payload) = rest.split_once(',').ok_or_else(|| {
+        ImageEmitError::TypeError("invalid data: URI: missing `,` payload separator".to_string())
+    })?;
+    let is_base64 = header
+        .split(';')
+        .skip(1)
+        .any(|part| part.trim().eq_ignore_ascii_case("base64"));
+    if !is_base64 {
+        return Err(ImageEmitError::TypeError(
+            "image() data: URI must use `;base64,` encoding".to_string(),
+        ));
+    }
+    decode_strict_base64(payload)
+}
+
+fn decode_strict_base64(raw: &str) -> Result<Vec<u8>, ImageEmitError> {
+    let cleaned: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    if cleaned.is_empty() {
+        return Err(ImageEmitError::TypeError(
+            "invalid base64 image payload: empty data".to_string(),
+        ));
+    }
+    BASE64_STANDARD
+        .decode(&cleaned)
+        .map_err(|e| ImageEmitError::TypeError(format!("invalid base64 image payload: {e}")))
+}
+
+fn mime_to_extension(mime_type: &str) -> &'static str {
+    match mime_type {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => "bin",
+    }
+}
+
+fn spill_image_dedup_in(
+    dir: &std::path::Path,
+    bytes: &[u8],
+    mime_type: &str,
+) -> Result<String, String> {
+    use std::io::Write;
+
+    let digest = Sha256::digest(bytes);
+    let mut hex_prefix = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex_prefix, "{b:02x}");
+    }
+    let ext = mime_to_extension(mime_type);
+    let target = dir.join(format!("codemode-image-{hex_prefix}.{ext}"));
+
+    if let Ok(meta) = std::fs::metadata(&target)
+        && meta.is_file()
+        && meta.len() as usize == bytes.len()
+    {
+        return Ok(target.display().to_string());
+    }
+
+    let mut tmp = tempfile::NamedTempFile::new_in(dir).map_err(|e| e.to_string())?;
+    tmp.write_all(bytes).map_err(|e| e.to_string())?;
+    tmp.flush().map_err(|e| e.to_string())?;
+    match tmp.persist_noclobber(&target) {
+        Ok(_) => Ok(target.display().to_string()),
+        Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            Ok(target.display().to_string())
+        }
+        Err(err) => Err(err.error.to_string()),
+    }
+}
+
+pub fn format_byte_size(bytes: usize) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if (bytes as f64) < MIB {
+        format!("{:.1} KiB", bytes as f64 / KIB)
+    } else {
+        format!("{:.1} MiB", bytes as f64 / MIB)
+    }
+}
+
+pub fn format_image_save_note(
+    mime_type: &str,
+    byte_length: usize,
+    saved_path: Option<&str>,
+    save_error: Option<&str>,
+) -> Option<String> {
+    if let Some(path) = saved_path {
+        Some(format!(
+            "[Image saved to {path} ({mime_type}, {})]",
+            format_byte_size(byte_length)
+        ))
+    } else {
+        save_error.map(|reason| format!("[Image could not be saved: {reason}]"))
     }
 }
 
@@ -1856,6 +2259,10 @@ fn err_envelope(error: String) -> String {
     serde_json::json!({ "ok": false, "error": error }).to_string()
 }
 
+fn typed_err_envelope(error_type: &str, error: String) -> String {
+    serde_json::json!({ "ok": false, "errorType": error_type, "error": error }).to_string()
+}
+
 fn cap_envelope() -> String {
     serde_json::json!({ "ok": false, "cap": true }).to_string()
 }
@@ -1873,6 +2280,7 @@ mod tests {
             explicit_max_output_tokens: None,
             ceilings: BudgetCeilings::default(),
             cancel: None,
+            store: None,
         }
     }
 
@@ -2152,12 +2560,12 @@ for (let i = 0; i < 100005; i++) {
     async fn cooperative_cancel_aborts_bash_and_marks_call_cancelled() {
         let dir = TempDir::new().unwrap();
         let ctx = HostContext::new(dir.path().to_path_buf(), None).unwrap();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_trigger = Arc::clone(&cancel);
+        let cancel = CancelToken::new();
+        let cancel_trigger = cancel.clone();
 
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(120)).await;
-            cancel_trigger.store(true, Ordering::SeqCst);
+            cancel_trigger.cancel();
         });
 
         #[cfg(windows)]
@@ -2176,6 +2584,7 @@ for (let i = 0; i < 100005; i++) {
                 explicit_max_output_tokens: None,
                 ceilings: BudgetCeilings::default(),
                 cancel: Some(cancel),
+                store: None,
             },
         )
         .await;
@@ -2349,5 +2758,457 @@ return {
         );
         assert!(formatted.contains("\"sameRef\": true"), "got: {formatted}");
         assert!(formatted.contains("\"json\": \"{}\""), "got: {formatted}");
+    }
+
+    fn req_with_store(code: &str, store: Arc<StoreBackend>) -> ExecuteRequest {
+        ExecuteRequest {
+            code: code.to_string(),
+            explicit_timeout_ms: None,
+            explicit_max_output_tokens: None,
+            ceilings: BudgetCeilings::default(),
+            cancel: None,
+            store: Some(store),
+        }
+    }
+
+    #[tokio::test]
+    async fn store_and_load_persist_across_calls_with_copy_isolation_and_atomic_rollback() {
+        let dir = TempDir::new().unwrap();
+        let store = StoreBackend::in_memory();
+
+        // Call 1: store structured value and verify read-your-own-writes + copy isolation.
+        let ctx1 = HostContext::new(dir.path().to_path_buf(), None).unwrap();
+        let r1 = execute(
+            ctx1,
+            req_with_store(
+                r#"
+store("cursor", { page: 2, nested: [1, 2] });
+const copy = load("cursor") as any;
+copy.page = 999;
+copy.nested.push(3);
+return load("cursor");
+"#,
+                Arc::clone(&store),
+            ),
+        )
+        .await;
+        assert!(r1.ok, "call 1 failed: {:?}", r1.error);
+        let f1 = format_execution_result(&r1);
+        assert!(f1.contains("\"page\": 2"), "got: {f1}");
+        assert!(!f1.contains("999"), "mutation leaked into store: {f1}");
+
+        // Call 2: read persisted value from Call 1, mutate copy, verify unaffected.
+        let ctx2 = HostContext::new(dir.path().to_path_buf(), None).unwrap();
+        let r2 = execute(
+            ctx2,
+            req_with_store(
+                r#"
+const cur = load("cursor") as any;
+cur.page = 77;
+return load("cursor");
+"#,
+                Arc::clone(&store),
+            ),
+        )
+        .await;
+        assert!(r2.ok, "call 2 failed: {:?}", r2.error);
+        assert!(format_execution_result(&r2).contains("\"page\": 2"));
+
+        // Call 3: write then throw -> rolled back atomically.
+        let ctx3 = HostContext::new(dir.path().to_path_buf(), None).unwrap();
+        let r3 = execute(
+            ctx3,
+            req_with_store(
+                r#"
+store("bad", 1);
+store("cursor", undefined);
+throw new Error("rollback");
+"#,
+                Arc::clone(&store),
+            ),
+        )
+        .await;
+        assert!(!r3.ok);
+
+        // Call 4: verify Call 3 did not pollute store; also test exit() commits atomically.
+        let ctx4 = HostContext::new(dir.path().to_path_buf(), None).unwrap();
+        let r4 = execute(
+            ctx4,
+            req_with_store(
+                r#"
+const before = { cursor: load("cursor"), bad: load("bad") ?? null };
+text(JSON.stringify(before));
+store("from_exit", 42);
+exit();
+"#,
+                Arc::clone(&store),
+            ),
+        )
+        .await;
+        assert!(r4.ok, "call 4 failed: {:?}", r4.error);
+        let f4 = format_execution_result(&r4);
+        assert!(f4.contains("\"page\":2"), "got: {f4}");
+        assert!(f4.contains("\"bad\":null"), "got: {f4}");
+
+        // Call 5: verify exit() committed and store(key, undefined) deletes.
+        let ctx5 = HostContext::new(dir.path().to_path_buf(), None).unwrap();
+        let r5 = execute(
+            ctx5,
+            req_with_store(
+                r#"
+const v = load("from_exit");
+store("from_exit", undefined);
+return { was: v, afterDelete: load("from_exit") === undefined };
+"#,
+                Arc::clone(&store),
+            ),
+        )
+        .await;
+        assert!(r5.ok, "call 5 failed: {:?}", r5.error);
+        let f5 = format_execution_result(&r5);
+        assert!(f5.contains("\"was\": 42"), "got: {f5}");
+        assert!(f5.contains("\"afterDelete\": true"), "got: {f5}");
+
+        // Verify deletion committed.
+        let ctx6 = HostContext::new(dir.path().to_path_buf(), None).unwrap();
+        let r6 = execute(
+            ctx6,
+            req_with_store("return load(\"from_exit\") === undefined;", store),
+        )
+        .await;
+        assert!(r6.ok);
+        assert!(format_execution_result(&r6).contains("true"));
+    }
+
+    #[tokio::test]
+    async fn store_enforces_range_error_caps_and_type_error_validation() {
+        let dir = TempDir::new().unwrap();
+        let store = StoreBackend::in_memory();
+
+        let ctx = HostContext::new(dir.path().to_path_buf(), None).unwrap();
+        let res = execute(
+            ctx,
+            req_with_store(
+                r#"
+const checks: Record<string, boolean> = {};
+
+// Non-string key -> TypeError
+try { store(123 as any, "x"); } catch (e) { checks.nonStrStore = e instanceof TypeError; }
+try { load(null as any); } catch (e) { checks.nonStrLoad = e instanceof TypeError; }
+
+// Circular object -> TypeError
+const cyc: any = {};
+cyc.self = cyc;
+try { store("cyc", cyc); } catch (e) { checks.circular = e instanceof TypeError; }
+
+// BigInt -> TypeError
+try { store("bi", BigInt(1)); } catch (e) { checks.bigint = e instanceof TypeError; }
+
+// Top-level function -> TypeError (does not delete existing key)
+store("keep", "alive");
+try { store("keep", () => {}); } catch (e) { checks.fnErr = e instanceof TypeError; }
+checks.keepIntact = load("keep") === "alive";
+
+// Single value > 262_144 chars -> RangeError
+try {
+  store("big", "a".repeat(262144));
+} catch (e: any) {
+  checks.singleCap = e instanceof RangeError && /256 KiB|images|payloads/i.test(e.message);
+}
+
+// Total > 1_048_576 chars -> RangeError
+const chunk = "b".repeat(250000);
+store("c0", chunk);
+store("c1", chunk);
+store("c2", chunk);
+store("c3", chunk);
+try {
+  store("c4", "c".repeat(60000));
+} catch (e: any) {
+  checks.totalCap = e instanceof RangeError && /1 MiB|images|payloads/i.test(e.message);
+}
+
+return checks;
+"#,
+                store,
+            ),
+        )
+        .await;
+
+        assert!(res.ok, "unexpected failure: {:?}", res.error);
+        let formatted = format_execution_result(&res);
+        for key in [
+            "nonStrStore",
+            "nonStrLoad",
+            "circular",
+            "bigint",
+            "fnErr",
+            "keepIntact",
+            "singleCap",
+            "totalCap",
+        ] {
+            assert!(
+                formatted.contains(&format!("\"{key}\": true")),
+                "expected {key} to be true, got:\n{formatted}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn image_supports_all_six_formats_validates_magic_bytes_and_dedups_temp_spill() {
+        let dir = TempDir::new().unwrap();
+        // Real magic headers for PNG, JPEG, GIF, and WebP.
+        let png_bytes: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRcodemode_p1_png_test";
+        let jpeg_bytes: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+        let gif_bytes: &[u8] = b"GIF89a\x01\x00\x01\x00\x00\x00\x00;";
+        let webp_bytes: &[u8] = b"RIFF\x10\x00\x00\x00WEBPVP8 \x04\x00\x00\x00test";
+
+        fs::write(dir.path().join("sample.png"), png_bytes).unwrap();
+        let png_b64 = BASE64_STANDARD.encode(png_bytes);
+        let padded_png_b64 = format!("  {}\\n  {}\\r\\n", &png_b64[..8], &png_b64[8..]);
+        let jpeg_b64 = BASE64_STANDARD.encode(jpeg_bytes);
+        let gif_b64 = BASE64_STANDARD.encode(gif_bytes);
+        let webp_b64 = BASE64_STANDARD.encode(webp_bytes);
+
+        let code = format!(
+            r#"
+// 1. data: URI with spoofed MIME (declared image/jpeg, actually PNG) + whitespace
+image("data:image/jpeg;base64,{padded_png_b64}");
+// 2. {{ image_url }} data URI
+image({{ image_url: "data:image/png;base64,{png_b64}" }});
+// 3. MCP / Pi image block with spoofed MIME (declared image/gif, actually JPEG)
+image({{ type: "image", data: "{jpeg_b64}", mimeType: "image/gif" }});
+// 4. Local ReadResult image object (GIF/PNG)
+const readImg = await tools.read({{ path: "sample.png" }});
+image(readImg as any);
+// 5. Local file path string
+image("sample.png");
+// 6. Legacy 2-argument (base64, mimeType) with spoofed MIME (declared image/png, actually GIF & WebP)
+image("{gif_b64}", "image/png");
+image("{webp_b64}", "image/png");
+return "ok";
+"#
+        );
+
+        let ctx = HostContext::new(dir.path().to_path_buf(), None).unwrap();
+        let res = execute(ctx, req(&code)).await;
+        assert!(res.ok, "image multi-format failed: {:?}", res.error);
+
+        let images: Vec<_> = res
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                OutputBlock::Image {
+                    mime_type,
+                    byte_length,
+                    saved_path,
+                    save_error,
+                    ..
+                } => Some((
+                    mime_type.as_str(),
+                    *byte_length,
+                    saved_path.as_deref(),
+                    save_error.as_deref(),
+                )),
+                _ => None,
+            })
+            .collect();
+
+        assert_eq!(images.len(), 7);
+        assert_eq!(images[0].0, "image/png");
+        assert_eq!(images[1].0, "image/png");
+        assert_eq!(images[2].0, "image/jpeg");
+        assert_eq!(images[3].0, "image/png");
+        assert_eq!(images[4].0, "image/png");
+        assert_eq!(images[5].0, "image/gif");
+        assert_eq!(images[6].0, "image/webp");
+
+        // All 4 PNG emissions (data URI, image_url, ReadResult, local path) dedup to the exact same temp file.
+        let png_path = images[0].2.expect("expected saved_path for PNG");
+        assert!(std::path::Path::new(png_path).exists());
+        assert_eq!(images[1].2, Some(png_path));
+        assert_eq!(images[3].2, Some(png_path));
+        assert_eq!(images[4].2, Some(png_path));
+        assert_eq!(images[0].1, png_bytes.len());
+        assert!(images.iter().all(|i| i.2.is_some() && i.3.is_none()));
+    }
+
+    #[tokio::test]
+    async fn image_rejects_remote_urls_corrupt_base64_and_spoofed_magic_with_type_error() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("plain.txt"), "not an image").unwrap();
+
+        let fake_png_b64 = BASE64_STANDARD.encode(b"this is definitely not a png");
+        let code = format!(
+            r#"
+const checks: Record<string, boolean> = {{}};
+const badInputs: Array<[string, () => void]> = [
+  ["httpsStr", () => image("https://example.com/cat.png")],
+  ["httpStr", () => image("http://example.com/cat.png")],
+  ["httpsObj", () => image({{ image_url: "https://example.com/cat.png" }} as any)],
+  ["nonDataUrlObj", () => image({{ image_url: "sample.png" }} as any)],
+  ["nonBase64DataUri", () => image("data:image/png,hello")],
+  ["corruptB64", () => image("data:image/png;base64,!!!not-valid-base64!!!")],
+  ["fakePngDataUri", () => image("data:image/png;base64,{fake_png_b64}")],
+  ["fakePngMcp", () => image({{ type: "image", data: "{fake_png_b64}", mimeType: "image/png" }} as any)],
+  ["fakePngLegacy", () => image("{fake_png_b64}", "image/png")],
+  ["plainTextFile", () => image("plain.txt")],
+  ["nullArg", () => image(null as any)],
+  ["wrongMcpType", () => image({{ type: "text", data: "{fake_png_b64}" }} as any)],
+];
+for (const [name, fn] of badInputs) {{
+  try {{
+    fn();
+    checks[name] = false;
+  }} catch (e) {{
+    checks[name] = e instanceof TypeError;
+  }}
+}}
+return checks;
+"#
+        );
+
+        let ctx = HostContext::new(dir.path().to_path_buf(), None).unwrap();
+        let res = execute(ctx, req(&code)).await;
+        assert!(res.ok, "unexpected error: {:?}", res.error);
+        let formatted = format_execution_result(&res);
+        for name in [
+            "httpsStr",
+            "httpStr",
+            "httpsObj",
+            "nonDataUrlObj",
+            "nonBase64DataUri",
+            "corruptB64",
+            "fakePngDataUri",
+            "fakePngMcp",
+            "fakePngLegacy",
+            "plainTextFile",
+            "nullArg",
+            "wrongMcpType",
+        ] {
+            assert!(
+                formatted.contains(&format!("\"{name}\": true")),
+                "expected {name} to throw TypeError, got:\n{formatted}"
+            );
+        }
+    }
+
+    #[test]
+    fn spill_image_degrades_gracefully_when_temp_dir_unwritable() {
+        let dir = TempDir::new().unwrap();
+        let missing_dir = dir.path().join("does-not-exist-subdir");
+        let err =
+            spill_image_dedup_in(&missing_dir, b"\x89PNG\r\n\x1a\n", "image/png").unwrap_err();
+        let note = format_image_save_note("image/png", 8, None, Some(&err)).unwrap();
+        assert!(
+            note.starts_with("[Image could not be saved: "),
+            "got: {note}"
+        );
+    }
+
+    fn is_os_pid_alive(pid: u32) -> bool {
+        #[cfg(unix)]
+        {
+            unsafe { libc::kill(pid as i32, 0) == 0 }
+        }
+        #[cfg(windows)]
+        {
+            let output = std::process::Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+                .output();
+            match output {
+                Ok(out) => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    stdout.contains(&format!("\"{pid}\""))
+                }
+                Err(_) => false,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn unawaited_bash_is_reaped_and_marked_cancelled_before_execute_returns() {
+        let dir = TempDir::new().unwrap();
+        #[cfg(windows)]
+        let spawn_cmd = "powershell -NoProfile -Command Set-Content -Path child.pid -Value $PID -NoNewline; Start-Sleep -Seconds 30";
+        #[cfg(not(windows))]
+        let spawn_cmd = "echo $$ > child.pid && exec sleep 30";
+
+        let code = format!(
+            r#"
+// Fire-and-forget unawaited long-running bash command:
+const _bg = tools.bash({{ command: "{spawn_cmd}", timeout_ms: 30000 }});
+// Wait via tools.read polling until the child has written its PID file so we know it actually spawned.
+for (let i = 0; i < 60; i++) {{
+  try {{
+    const r = await tools.read({{ path: "child.pid" }});
+    if (r.kind === "text" && r.content.trim().length > 0) {{
+      return r.content.trim();
+    }}
+  }} catch {{}}
+  await tools.bash({{ command: "echo wait" }});
+}}
+throw new Error("child.pid never appeared");
+"#
+        );
+
+        let ctx = HostContext::new(dir.path().to_path_buf(), None).unwrap();
+        let res = execute(ctx, req(&code)).await;
+        assert!(res.ok, "unexpected failure: {:?}", res.error);
+
+        let pid_text = res
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                OutputBlock::Text { text } => Some(text.trim()),
+                _ => None,
+            })
+            .expect("expected returned PID text");
+        let child_pid: u32 = pid_text
+            .trim_matches('"')
+            .trim()
+            .parse()
+            .unwrap_or_else(|e| panic!("failed to parse child pid `{pid_text}`: {e}"));
+
+        // Unawaited bash call must be marked cancelled in the call ledger.
+        assert!(
+            res.calls
+                .iter()
+                .any(|c| c.name == "bash" && c.status == CallStatus::Cancelled),
+            "expected unawaited bash call to be recorded as cancelled, got: {:?}",
+            res.calls
+        );
+
+        // Immediately upon execute() returning, the spawned child process must already be dead.
+        assert!(
+            !is_os_pid_alive(child_pid),
+            "expected unawaited bash child PID {child_pid} to be reaped before execute() returned"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_token_propagates_parent_to_child_without_polling() {
+        let parent = CancelToken::new();
+        let child = parent.child_token();
+        assert!(!child.is_cancelled());
+
+        let waiter = tokio::spawn({
+            let child = child.clone();
+            async move {
+                child.cancelled().await;
+            }
+        });
+        tokio::task::yield_now().await;
+        parent.cancel();
+
+        tokio::time::timeout(Duration::from_millis(200), waiter)
+            .await
+            .expect("child cancelled() should wake immediately")
+            .unwrap();
+        assert!(child.is_cancelled());
+
+        // Child created from an already-cancelled parent is immediately cancelled.
+        let late_child = parent.child_token();
+        assert!(late_child.is_cancelled());
     }
 }

@@ -3,17 +3,106 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
+use tokio::sync::Notify;
 
 use crate::host_tools::{HostContext, HostToolError};
 
 static SPILL_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Event-driven hierarchical cooperative cancellation token.
+///
+/// Supports immediate `Notify`-backed async wakeups without polling loops and parent-to-child
+/// cancellation propagation using `Weak` child references so expired children do not leak.
+#[derive(Debug, Clone)]
+pub struct CancelToken {
+    inner: Arc<CancelInner>,
+}
+
+#[derive(Debug)]
+struct CancelInner {
+    cancelled: AtomicBool,
+    notify: Notify,
+    children: Mutex<Vec<Weak<CancelInner>>>,
+}
+
+impl Default for CancelToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(CancelInner {
+                cancelled: AtomicBool::new(false),
+                notify: Notify::new(),
+                children: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    /// Creates a child token linked to `self`. If `self` is already cancelled, the returned
+    /// child is immediately cancelled; otherwise cancelling `self` immediately cancels the child.
+    pub fn child_token(&self) -> Self {
+        let child = Self::new();
+        let mut guard = self.inner.children.lock().expect("cancel lock poisoned");
+        if self.inner.cancelled.load(Ordering::Acquire) {
+            child.inner.cancelled.store(true, Ordering::Release);
+            return child;
+        }
+        guard.retain(|w| w.strong_count() > 0);
+        guard.push(Arc::downgrade(&child.inner));
+        child
+    }
+
+    /// Cancels `self`, wakes all awaiting tasks, and propagates cancellation to all live children.
+    pub fn cancel(&self) {
+        let children_to_cancel: Vec<CancelToken> = {
+            let mut guard = self.inner.children.lock().expect("cancel lock poisoned");
+            if self.inner.cancelled.swap(true, Ordering::SeqCst) {
+                return;
+            }
+            self.inner.notify.notify_waiters();
+            guard
+                .drain(..)
+                .filter_map(|w| w.upgrade().map(|inner| CancelToken { inner }))
+                .collect()
+        };
+        for child in children_to_cancel {
+            child.cancel();
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.inner.cancelled.load(Ordering::Acquire)
+    }
+
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// Completes immediately if already cancelled, or awaits `cancel()` without polling.
+    pub async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let notified = self.inner.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct BashArgs {
@@ -41,7 +130,7 @@ pub async fn run_bash(ctx: &HostContext, args: BashArgs) -> Result<BashOutput, H
 pub async fn run_bash_with_cancel(
     ctx: &HostContext,
     args: BashArgs,
-    cancel: Option<Arc<AtomicBool>>,
+    cancel: Option<CancelToken>,
 ) -> Result<BashOutput, HostToolError> {
     run_bash_internal(ctx, args, cancel, std::env::temp_dir()).await
 }
@@ -49,7 +138,7 @@ pub async fn run_bash_with_cancel(
 async fn run_bash_internal(
     ctx: &HostContext,
     args: BashArgs,
-    cancel: Option<Arc<AtomicBool>>,
+    cancel: Option<CancelToken>,
     spill_dir: PathBuf,
 ) -> Result<BashOutput, HostToolError> {
     if args.command.trim().is_empty() {
@@ -164,28 +253,16 @@ async fn run_bash_internal(
     })
 }
 
-fn is_cancelled(cancel: &Option<Arc<AtomicBool>>) -> bool {
-    cancel
-        .as_ref()
-        .is_some_and(|flag| flag.load(Ordering::Acquire))
+fn is_cancelled(cancel: &Option<CancelToken>) -> bool {
+    cancel.as_ref().is_some_and(CancelToken::is_cancelled)
 }
 
-async fn wait_for_cancel(cancel: Option<&Arc<AtomicBool>>) {
-    let Some(flag) = cancel else {
+async fn wait_for_cancel(cancel: Option<&CancelToken>) {
+    let Some(token) = cancel else {
         std::future::pending::<()>().await;
         return;
     };
-    if flag.load(Ordering::Acquire) {
-        return;
-    }
-    let mut interval = tokio::time::interval(Duration::from_millis(15));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        interval.tick().await;
-        if flag.load(Ordering::Acquire) {
-            return;
-        }
-    }
+    token.cancelled().await;
 }
 
 async fn cleanup_tasks_and_spill(
@@ -734,11 +811,11 @@ mod tests {
         #[cfg(not(windows))]
         let slow_cmd = "sleep 15";
 
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_trigger = Arc::clone(&cancel);
+        let cancel = CancelToken::new();
+        let cancel_trigger = cancel.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(150)).await;
-            cancel_trigger.store(true, Ordering::Release);
+            cancel_trigger.cancel();
         });
 
         let started = Instant::now();
@@ -766,7 +843,8 @@ mod tests {
     async fn bash_pre_cancelled_token_aborts_immediately() {
         let dir = TempDir::new().unwrap();
         let ctx = HostContext::new(dir.path().to_path_buf(), None).unwrap();
-        let cancel = Arc::new(AtomicBool::new(true));
+        let cancel = CancelToken::new();
+        cancel.cancel();
 
         let err = run_bash_with_cancel(
             &ctx,

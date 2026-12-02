@@ -7,6 +7,7 @@ pub mod mcp;
 pub mod options;
 pub mod sandbox;
 pub mod shell;
+pub mod store;
 pub mod transpile;
 
 use std::fs;
@@ -18,7 +19,10 @@ use anyhow::{Context, Result};
 use crate::cli::{Cli, Command, ExecArgs, HookCommand};
 use crate::host_tools::HostContext;
 use crate::options::BudgetCeilings;
-use crate::sandbox::{ExecuteRequest, OutputBlock, format_execution_result};
+use crate::sandbox::{
+    ExecuteRequest, OutputBlock, format_execution_result, format_image_save_note,
+};
+use crate::store::{StoreBackend, resolve_store_file};
 
 pub async fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
@@ -76,6 +80,8 @@ async fn run_exec(args: ExecArgs) -> Result<ExitCode> {
     };
 
     let host_ctx = build_host_context(args.cwd, args.root, args.restrict_root)?;
+    let store_path = resolve_store_file(args.store_file);
+    let store = StoreBackend::open(store_path)?;
     let ceilings = BudgetCeilings::default();
     let result = sandbox::execute(
         host_ctx,
@@ -85,6 +91,7 @@ async fn run_exec(args: ExecArgs) -> Result<ExitCode> {
             explicit_max_output_tokens: args.max_output_tokens,
             ceilings,
             cancel: None,
+            store: Some(store),
         },
     )
     .await;
@@ -94,7 +101,22 @@ async fn run_exec(args: ExecArgs) -> Result<ExitCode> {
     } else {
         println!("{}", format_execution_result(&result));
         for block in &result.blocks {
-            if let OutputBlock::Image { mime_type, data } = block {
+            if let OutputBlock::Image {
+                mime_type,
+                data,
+                byte_length,
+                saved_path,
+                save_error,
+            } = block
+            {
+                if let Some(note) = format_image_save_note(
+                    mime_type,
+                    *byte_length,
+                    saved_path.as_deref(),
+                    save_error.as_deref(),
+                ) {
+                    println!("{note}");
+                }
                 println!("[image {mime_type}, {} base64 chars]", data.len());
             }
         }

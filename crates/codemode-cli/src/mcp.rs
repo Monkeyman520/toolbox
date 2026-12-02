@@ -1,29 +1,206 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 use crate::cli::McpArgs;
 use crate::dts::CODEMODE_DTS;
 use crate::host_tools::HostContext;
-use crate::options::BudgetCeilings;
-use crate::sandbox::{self, ExecuteRequest, OutputBlock, format_execution_result};
+use crate::options::{BudgetCeilings, parse_script_options};
+use crate::sandbox::{
+    self, CancelToken, ExecuteRequest, OutputBlock, build_timeout_result, format_execution_result,
+    format_image_save_note,
+};
+use crate::store::{StoreBackend, resolve_store_file};
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
+pub const DEFAULT_MAX_CONCURRENT: usize = 4;
+pub const MAX_CONCURRENT_ENV: &str = "CODEMODE_MAX_CONCURRENT";
+
+/// Resolves the effective concurrency slot limit (`--max-concurrent` > `CODEMODE_MAX_CONCURRENT` > `4`).
+pub fn resolve_max_concurrent(cli_flag: Option<usize>) -> Result<usize> {
+    if let Some(n) = cli_flag {
+        if n == 0 {
+            return Err(anyhow!("--max-concurrent must be >= 1"));
+        }
+        return Ok(n);
+    }
+
+    if let Ok(raw) = std::env::var(MAX_CONCURRENT_ENV) {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let parsed: usize = trimmed.parse().map_err(|err| {
+                anyhow!(
+                    "invalid {MAX_CONCURRENT_ENV}=`{trimmed}` (expected positive integer): {err}"
+                )
+            })?;
+            if parsed == 0 {
+                return Err(anyhow!("{MAX_CONCURRENT_ENV} must be >= 1"));
+            }
+            return Ok(parsed);
+        }
+    }
+
+    Ok(DEFAULT_MAX_CONCURRENT)
+}
+
+#[derive(Debug)]
+struct FifoState {
+    available: usize,
+    waiters: VecDeque<oneshot::Sender<FifoPermit>>,
+}
+
+/// Strictly arrival-order FIFO concurrency limiter.
+///
+/// Callers register their position synchronously via [`enqueue`](Self::enqueue) before spawning
+/// async tasks so Tokio task scheduling cannot reorder back-to-back arrivals. Dropping a queued
+/// [`FifoTicket`] (on cancellation or timeout) never leaks a slot because permits are transferred
+/// directly through the oneshot channel and auto-released on `Drop`.
+#[derive(Debug)]
+pub struct FifoConcurrencyLimiter {
+    max_concurrent: usize,
+    state: Mutex<FifoState>,
+}
+
+#[derive(Debug)]
+pub struct FifoPermit {
+    limiter: Option<Arc<FifoConcurrencyLimiter>>,
+}
+
+impl Drop for FifoPermit {
+    fn drop(&mut self) {
+        if let Some(limiter) = self.limiter.take() {
+            limiter.release_slot();
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum AcquireError {
+    Cancelled,
+    TimedOut,
+}
+
+#[derive(Debug)]
+pub enum FifoTicket {
+    Immediate(FifoPermit),
+    Queued(oneshot::Receiver<FifoPermit>),
+}
+
+impl FifoTicket {
+    pub async fn acquire(
+        self,
+        cancel: Option<&CancelToken>,
+        deadline: Instant,
+    ) -> Result<FifoPermit, AcquireError> {
+        if cancel.is_some_and(CancelToken::is_cancelled) {
+            return Err(AcquireError::Cancelled);
+        }
+        match self {
+            Self::Immediate(permit) => Ok(permit),
+            Self::Queued(mut rx) => {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(AcquireError::TimedOut);
+                }
+                let sleep = tokio::time::sleep(remaining);
+                tokio::pin!(sleep);
+
+                let cancel_fut = async {
+                    match cancel {
+                        Some(tok) => tok.cancelled().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                tokio::pin!(cancel_fut);
+
+                tokio::select! {
+                    biased;
+                    _ = &mut cancel_fut => Err(AcquireError::Cancelled),
+                    res = &mut rx => res.map_err(|_| AcquireError::Cancelled),
+                    _ = &mut sleep => Err(AcquireError::TimedOut),
+                }
+            }
+        }
+    }
+}
+
+impl FifoConcurrencyLimiter {
+    pub fn new(max_concurrent: usize) -> Arc<Self> {
+        let slots = max_concurrent.max(1);
+        Arc::new(Self {
+            max_concurrent: slots,
+            state: Mutex::new(FifoState {
+                available: slots,
+                waiters: VecDeque::new(),
+            }),
+        })
+    }
+
+    pub fn max_concurrent(&self) -> usize {
+        self.max_concurrent
+    }
+
+    /// Synchronously reserves a slot or registers a FIFO waiter in exact arrival order.
+    pub fn enqueue(self: &Arc<Self>) -> FifoTicket {
+        let mut guard = self.state.lock().expect("limiter lock poisoned");
+        if guard.available > 0 && guard.waiters.is_empty() {
+            guard.available -= 1;
+            FifoTicket::Immediate(FifoPermit {
+                limiter: Some(Arc::clone(self)),
+            })
+        } else {
+            let (tx, rx) = oneshot::channel();
+            guard.waiters.push_back(tx);
+            FifoTicket::Queued(rx)
+        }
+    }
+
+    fn release_slot(self: &Arc<Self>) {
+        loop {
+            let next_tx = {
+                let mut guard = self.state.lock().expect("limiter lock poisoned");
+                match guard.waiters.pop_front() {
+                    Some(tx) => Some(tx),
+                    None => {
+                        guard.available += 1;
+                        return;
+                    }
+                }
+            };
+            if let Some(tx) = next_tx {
+                let permit = FifoPermit {
+                    limiter: Some(Arc::clone(self)),
+                };
+                match tx.send(permit) {
+                    Ok(()) => return,
+                    Err(mut rejected_permit) => {
+                        // Waiter was cancelled or timed out before receiving; disarm its Drop and
+                        // pass the slot to the next live FIFO waiter.
+                        rejected_permit.limiter.take();
+                        continue;
+                    }
+                }
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct McpServerConfig {
     pub host_ctx: HostContext,
     pub ceilings: BudgetCeilings,
     pub log_file: Option<PathBuf>,
+    pub store: Arc<StoreBackend>,
+    pub limiter: Arc<FifoConcurrencyLimiter>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -74,7 +251,7 @@ struct CancelledNotificationParams {
     reason: Option<String>,
 }
 
-type InFlightMap = Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>;
+type InFlightMap = Arc<Mutex<HashMap<String, CancelToken>>>;
 
 pub async fn run_stdio(args: McpArgs) -> Result<()> {
     let host_ctx = crate::build_host_context(args.cwd, args.root, args.restrict_root)?;
@@ -90,10 +267,17 @@ pub async fn run_stdio(args: McpArgs) -> Result<()> {
             .min(ceilings.max_output_tokens_ceiling);
     }
 
+    let store_path = resolve_store_file(args.store_file);
+    let store = StoreBackend::open(store_path)?;
+    let max_concurrent = resolve_max_concurrent(args.max_concurrent)?;
+    let limiter = FifoConcurrencyLimiter::new(max_concurrent);
+
     let config = Arc::new(McpServerConfig {
         host_ctx,
         ceilings,
         log_file: args.log_file,
+        store,
+        limiter,
     });
 
     log_diag(&config, "codemode mcp stdio server starting");
@@ -183,11 +367,13 @@ where
             }
             "tools/call" => {
                 let key = canonical_request_id(&id);
-                let cancel_token = Arc::new(AtomicBool::new(false));
+                let cancel_token = CancelToken::new();
                 {
                     let mut map = in_flight.lock().expect("in_flight lock poisoned");
-                    map.insert(key.clone(), Arc::clone(&cancel_token));
+                    map.insert(key.clone(), cancel_token.clone());
                 }
+                // Register FIFO position synchronously in stdin arrival order before spawning.
+                let ticket = config.limiter.enqueue();
 
                 let task_cfg = Arc::clone(&config);
                 let task_in_flight = Arc::clone(&in_flight);
@@ -199,21 +385,22 @@ where
                         &task_cfg,
                         id,
                         params,
-                        Some(Arc::clone(&cancel_token)),
+                        Some(cancel_token.clone()),
+                        ticket,
                     )
                     .await;
 
                     {
                         let mut map = task_in_flight.lock().expect("in_flight lock poisoned");
                         if let Some(current) = map.get(&key)
-                            && Arc::ptr_eq(current, &cancel_token)
+                            && current.ptr_eq(&cancel_token)
                         {
                             map.remove(&key);
                         }
                     }
 
                     // Per MCP 2025-03-26, suppress emitting a JSON-RPC response for cancelled requests.
-                    if cancel_token.load(Ordering::SeqCst) {
+                    if cancel_token.is_cancelled() {
                         log_diag(
                             &task_cfg,
                             &format!("suppressed response for cancelled requestId={key}"),
@@ -239,7 +426,7 @@ where
     {
         let map = in_flight.lock().expect("in_flight lock poisoned");
         for token in map.values() {
-            token.store(true, Ordering::SeqCst);
+            token.cancel();
         }
     }
     for handle in active_tasks {
@@ -278,8 +465,8 @@ fn handle_cancelled_notification(
         map.get(&key).cloned()
     };
 
-    if let Some(flag) = token {
-        flag.store(true, Ordering::SeqCst);
+    if let Some(cancel_token) = token {
+        cancel_token.cancel();
         match parsed.reason {
             Some(reason) if !reason.trim().is_empty() => log_diag(
                 config,
@@ -315,7 +502,10 @@ pub async fn handle_raw_message(config: &McpServerConfig, raw: &str) -> Option<V
         "initialize" => handle_initialize(id, &req.params),
         "ping" => ok_response(id, json!({})),
         "tools/list" => handle_tools_list(id),
-        "tools/call" => handle_tools_call_with_cancel(config, id, req.params, None).await,
+        "tools/call" => {
+            let ticket = config.limiter.enqueue();
+            handle_tools_call_with_cancel(config, id, req.params, None, ticket).await
+        }
         other => error_response(id, -32601, format!("Method not found: {other}")),
     };
 
@@ -348,7 +538,7 @@ fn handle_initialize(id: Value, params: &Value) -> Value {
 
 fn handle_tools_list(id: Value) -> Value {
     let description = format!(
-        "Execute a JavaScript or TypeScript script inside an isolated per-call QuickJS sandbox with Pi-style local tools (`tools.read`, `tools.write`, `tools.edit`, `tools.bash`) and output helpers (`text`, `image`, `exit`). Batch parallel reads, filtering, edits, and command checks in one call so intermediate payloads never bloat LLM context.\n\n```ts\n{CODEMODE_DTS}```"
+        "Execute a JavaScript or TypeScript script inside an isolated per-call QuickJS sandbox with Pi-style local tools (`tools.read`, `tools.write`, `tools.edit`, `tools.bash`), synchronous cross-call KV state (`store`, `load`), and output/control helpers (`text`, `image`, `exit`). Batch parallel reads, filtering, edits, and command checks in one call so intermediate payloads never bloat LLM context.\n\n```ts\n{CODEMODE_DTS}```"
     );
 
     ok_response(
@@ -363,7 +553,7 @@ fn handle_tools_list(id: Value) -> Value {
                         "properties": {
                             "code": {
                                 "type": "string",
-                                "description": "JavaScript or TypeScript async script body. Supports top-level `await`, `return`, `text(...)`, `image(...)`, `exit()`, and optional line-1 `// @options: {\"timeout_ms\": ..., \"max_output_tokens\": ...}`."
+                                "description": "JavaScript or TypeScript async script body. Supports top-level `await`, `return`, `text(...)`, `image(...)`, `store(...)`, `load(...)`, `exit()`, and optional line-1 `// @options: {\"timeout_ms\": ..., \"max_output_tokens\": ...}`."
                             },
                             "cwd": {
                                 "type": "string",
@@ -393,7 +583,8 @@ async fn handle_tools_call_with_cancel(
     config: &McpServerConfig,
     id: Value,
     params: Value,
-    cancel: Option<Arc<AtomicBool>>,
+    cancel: Option<CancelToken>,
+    ticket: FifoTicket,
 ) -> Value {
     let parsed: ToolCallParams = match serde_json::from_value(params) {
         Ok(p) => p,
@@ -429,14 +620,78 @@ async fn handle_tools_call_with_cancel(
         }
     }
 
+    let admission_started = Instant::now();
+    let script_opts = parse_script_options(&args.code)
+        .map(|p| p.options)
+        .unwrap_or_default();
+    let effective_budgets =
+        config
+            .ceilings
+            .resolve(&script_opts, args.timeout_ms, args.max_output_tokens);
+    let deadline = admission_started + Duration::from_millis(effective_budgets.timeout_ms);
+
+    let _permit = match ticket.acquire(cancel.as_ref(), deadline).await {
+        Ok(permit) => permit,
+        Err(AcquireError::Cancelled) => {
+            return ok_response(
+                id,
+                json!({
+                    "content": [{ "type": "text", "text": "execution aborted" }],
+                    "isError": true
+                }),
+            );
+        }
+        Err(AcquireError::TimedOut) => {
+            let timeout_res = build_timeout_result(
+                admission_started,
+                effective_budgets,
+                format!(
+                    "execution timed out after {}ms while waiting for a concurrency slot (max_concurrent={})",
+                    effective_budgets.timeout_ms,
+                    config.limiter.max_concurrent()
+                ),
+            );
+            return ok_response(
+                id,
+                json!({
+                    "content": [{ "type": "text", "text": format_execution_result(&timeout_res) }],
+                    "isError": true
+                }),
+            );
+        }
+    };
+
+    let remaining_ms = deadline
+        .saturating_duration_since(Instant::now())
+        .as_millis() as u64;
+    if remaining_ms == 0 {
+        let timeout_res = build_timeout_result(
+            admission_started,
+            effective_budgets,
+            format!(
+                "execution timed out after {}ms while waiting for a concurrency slot (max_concurrent={})",
+                effective_budgets.timeout_ms,
+                config.limiter.max_concurrent()
+            ),
+        );
+        return ok_response(
+            id,
+            json!({
+                "content": [{ "type": "text", "text": format_execution_result(&timeout_res) }],
+                "isError": true
+            }),
+        );
+    }
+
     let exec_res = sandbox::execute(
         effective_ctx,
         ExecuteRequest {
             code: args.code,
-            explicit_timeout_ms: args.timeout_ms,
+            explicit_timeout_ms: Some(remaining_ms),
             explicit_max_output_tokens: args.max_output_tokens,
             ceilings: config.ceilings,
             cancel,
+            store: Some(Arc::clone(&config.store)),
         },
     )
     .await;
@@ -459,7 +714,25 @@ async fn handle_tools_call_with_cancel(
         "text": formatted_text
     })];
     for block in exec_res.blocks {
-        if let OutputBlock::Image { data, mime_type } = block {
+        if let OutputBlock::Image {
+            data,
+            mime_type,
+            byte_length,
+            saved_path,
+            save_error,
+        } = block
+        {
+            if let Some(note) = format_image_save_note(
+                &mime_type,
+                byte_length,
+                saved_path.as_deref(),
+                save_error.as_deref(),
+            ) {
+                content.push(json!({
+                    "type": "text",
+                    "text": note
+                }));
+            }
             content.push(json!({
                 "type": "image",
                 "data": data,
@@ -518,6 +791,8 @@ mod tests {
             host_ctx: HostContext::new(dir.path().to_path_buf(), None).unwrap(),
             ceilings: BudgetCeilings::default(),
             log_file: None,
+            store: StoreBackend::in_memory(),
+            limiter: FifoConcurrencyLimiter::new(DEFAULT_MAX_CONCURRENT),
         }
     }
 
@@ -707,5 +982,78 @@ mod tests {
         line.clear();
         let extra = reader.read_line(&mut line).await.unwrap();
         assert_eq!(extra, 0, "unexpected stray stdout line: {line}");
+    }
+
+    #[test]
+    fn resolve_max_concurrent_rejects_zero() {
+        assert_eq!(resolve_max_concurrent(Some(2)).unwrap(), 2);
+        assert!(resolve_max_concurrent(Some(0)).is_err());
+    }
+
+    #[tokio::test]
+    async fn fifo_limiter_enforces_strict_arrival_order_and_skips_cancelled_waiters() {
+        let limiter = FifoConcurrencyLimiter::new(1);
+        let order: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let t1 = limiter.enqueue();
+        let t2 = limiter.enqueue();
+        let t3 = limiter.enqueue();
+        let t4 = limiter.enqueue();
+
+        let p1 = t1
+            .acquire(None, Instant::now() + Duration::from_secs(5))
+            .await
+            .unwrap();
+        order.lock().unwrap().push("r1");
+
+        // Cancel t2 while queued.
+        let cancel_t2 = CancelToken::new();
+        let h2 = tokio::spawn({
+            let cancel_t2 = cancel_t2.clone();
+            async move {
+                t2.acquire(Some(&cancel_t2), Instant::now() + Duration::from_secs(5))
+                    .await
+            }
+        });
+
+        let h3 = tokio::spawn({
+            let order = Arc::clone(&order);
+            async move {
+                let p3 = t3
+                    .acquire(None, Instant::now() + Duration::from_secs(5))
+                    .await
+                    .unwrap();
+                order.lock().unwrap().push("r3");
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                drop(p3);
+            }
+        });
+
+        let h4 = tokio::spawn({
+            let order = Arc::clone(&order);
+            async move {
+                let p4 = t4
+                    .acquire(None, Instant::now() + Duration::from_secs(5))
+                    .await
+                    .unwrap();
+                order.lock().unwrap().push("r4");
+                drop(p4);
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        cancel_t2.cancel();
+        assert!(matches!(h2.await.unwrap(), Err(AcquireError::Cancelled)));
+
+        // Release slot 1 -> r3 must run before r4, without leaking t2's slot.
+        drop(p1);
+        h3.await.unwrap();
+        h4.await.unwrap();
+
+        assert_eq!(*order.lock().unwrap(), vec!["r1", "r3", "r4"]);
+
+        // Slot must now be free again.
+        let t5 = limiter.enqueue();
+        assert!(matches!(t5, FifoTicket::Immediate(_)));
     }
 }
