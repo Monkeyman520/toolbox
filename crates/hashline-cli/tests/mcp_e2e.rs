@@ -492,3 +492,192 @@ fn scenario_4_p0_batch_coalescing_alias_recovery_fidelity_and_read_eof() {
         "E_BAD_SHAPE"
     );
 }
+
+#[test]
+fn scenario_5_p1_grep_timeout_mcp_cancellation_and_ping_responsiveness() {
+    let ws = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    let log_file = state.path().join("mcp-cancel.log");
+
+    // Populate enough files so a broad `grep` is definitely in-flight when cancelled.
+    let body = "alpha beta gamma delta epsilon zeta eta theta\n".repeat(400);
+    for i in 0..80 {
+        fs::write(ws.path().join(format!("file_{i:03}.txt")), &body).unwrap();
+    }
+
+    let bin = env!("CARGO_BIN_EXE_hashline");
+    let mut child = Command::new(bin)
+        .args([
+            "--cwd",
+            ws.path().to_str().unwrap(),
+            "--root",
+            ws.path().to_str().unwrap(),
+            "--restrict-root",
+            "--state-dir",
+            state.path().to_str().unwrap(),
+            "mcp",
+            "--log-file",
+            log_file.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn hashline mcp");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let read_frame = |out: &mut BufReader<ChildStdout>| -> Value {
+        let mut line = String::new();
+        let n = out.read_line(&mut line).unwrap();
+        assert!(n > 0, "MCP server closed stdout unexpectedly");
+        serde_json::from_str(line.trim()).expect("strict JSON-RPC line")
+    };
+
+    // 1. Initialize & check `grep` schema exposes `timeoutMs`.
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2025-03-26", "capabilities": {}, "clientInfo": { "name": "p1-e2e", "version": "1" } }
+        })
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let init_resp = read_frame(&mut stdout);
+    assert_eq!(init_resp["id"], 1);
+    let list_resp = read_frame(&mut stdout);
+    assert_eq!(list_resp["id"], 2);
+    let grep_tool = list_resp["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "grep")
+        .unwrap();
+    assert_eq!(
+        grep_tool["inputSchema"]["properties"]["timeoutMs"]["minimum"],
+        500
+    );
+
+    // 2. Send heavy `grep` (id 42), immediately cancel it via MCP `notifications/cancelled`,
+    //    also send an unknown cancellation (id 99999), then `ping` (id 43) and a clean `grep` (id 44).
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 42,
+            "method": "tools/call",
+            "params": {
+                "name": "grep",
+                "arguments": {
+                    "pattern": "alpha.*theta",
+                    "limit": 2000,
+                    "timeoutMs": 30000
+                }
+            }
+        })
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": 42, "reason": "user cancelled e2e" }
+        })
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": 99999, "reason": "unknown id" }
+        })
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({ "jsonrpc": "2.0", "id": 43, "method": "ping" })
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 44,
+            "method": "tools/call",
+            "params": {
+                "name": "grep",
+                "arguments": {
+                    "pattern": "alpha",
+                    "path": "file_000.txt",
+                    "limit": 5,
+                    "timeoutMs": 500
+                }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin); // Close stdin so server drains cleanly and exits.
+
+    let mut responses = Vec::new();
+    let mut buf = String::new();
+    while stdout.read_line(&mut buf).unwrap() > 0 {
+        let trimmed = buf.trim();
+        if !trimmed.is_empty() {
+            responses.push(serde_json::from_str::<Value>(trimmed).unwrap());
+        }
+        buf.clear();
+    }
+
+    let status = child.wait().unwrap();
+    assert!(status.success(), "MCP server should exit cleanly on EOF");
+
+    // Cancelled request id=42 MUST NOT emit any stdout JSON-RPC frame per MCP 2025-03-26.
+    assert!(
+        responses.iter().all(|r| r["id"] != 42),
+        "cancelled request 42 must not produce a stdout response: {responses:?}"
+    );
+    // Ping id=43 and follow-up grep id=44 MUST succeed.
+    let ping_resp = responses
+        .iter()
+        .find(|r| r["id"] == 43)
+        .expect("ping reply");
+    assert_eq!(ping_resp["result"], json!({}));
+
+    let grep_ok = responses
+        .iter()
+        .find(|r| r["id"] == 44)
+        .expect("follow-up grep reply");
+    assert_eq!(grep_ok["result"]["isError"], false);
+    assert_eq!(grep_ok["result"]["structuredContent"]["matches"], 5);
+
+    // Diagnostic log MUST record both cancellation signal and response suppression.
+    let log_text = fs::read_to_string(&log_file).unwrap();
+    assert!(
+        log_text.contains("notifications/cancelled"),
+        "expected cancellation log entry, got:\n{log_text}"
+    );
+    assert!(
+        log_text.contains("suppressing stdout response per MCP 2025-03-26"),
+        "expected response suppression log entry, got:\n{log_text}"
+    );
+}

@@ -177,6 +177,9 @@ pub struct GrepArgs {
     pub context: usize,
     #[arg(long, default_value_t = 100)]
     pub limit: usize,
+    /// Search timeout in milliseconds (overrides config `grepTimeoutMs`; clamped to 500..=300000).
+    #[arg(long)]
+    pub timeout_ms: Option<u64>,
 }
 
 #[derive(Debug, Args)]

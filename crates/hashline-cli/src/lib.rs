@@ -163,6 +163,22 @@ fn apply_config_setting(cfg: &mut Config, key: &str, val: &str) -> HashlineResul
                     .collect()
             };
         }
+        "autoReadAllMaxBytes" => {
+            let lower = val.to_ascii_lowercase();
+            if lower.is_empty() || matches!(lower.as_str(), "default" | "none" | "null") {
+                cfg.auto_read_all_max_bytes = None;
+            } else {
+                let parsed = val.parse::<usize>().map_err(|_| {
+                    HashlineError::new(
+                        ErrorCode::Config,
+                        format!(
+                            "Invalid integer for `autoReadAllMaxBytes`: `{val}` (expected bytes or default|none|null)."
+                        ),
+                    )
+                })?;
+                cfg.auto_read_all_max_bytes = Some(parsed);
+            }
+        }
         "anchorGrepEnabled" => cfg.anchor_grep_enabled = parse_bool(val, key)?,
         "copyMoveEnabled" => cfg.copy_move_enabled = parse_bool(val, key)?,
         "replaceMatchEnabled" => cfg.replace_match_enabled = parse_bool(val, key)?,
@@ -182,6 +198,14 @@ fn apply_config_setting(cfg: &mut Config, key: &str, val: &str) -> HashlineResul
                 HashlineError::new(
                     ErrorCode::Config,
                     format!("Invalid integer for `undoRetentionDays`: `{val}`."),
+                )
+            })?;
+        }
+        "grepTimeoutMs" => {
+            cfg.grep_timeout_ms = val.parse::<u64>().map_err(|_| {
+                HashlineError::new(
+                    ErrorCode::Config,
+                    format!("Invalid integer for `grepTimeoutMs`: `{val}`."),
                 )
             })?;
         }

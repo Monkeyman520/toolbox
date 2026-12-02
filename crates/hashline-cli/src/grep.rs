@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use globset::{GlobBuilder, GlobMatcher};
@@ -20,7 +21,7 @@ use crate::fs_util::{MAX_FILE_BYTES, load_text_file};
 pub const MAX_GREP_ROWS: usize = 2_000;
 pub const MAX_GREP_BYTES: usize = 50 * 1024;
 pub const MAX_GREP_FRAGMENT_BYTES: usize = 500;
-pub const DEFAULT_GREP_TIMEOUT_MS: u64 = 10_000;
+pub use crate::config::DEFAULT_GREP_TIMEOUT_MS;
 
 #[derive(Debug, Clone)]
 pub struct GrepRequest {
@@ -34,11 +35,83 @@ pub struct GrepRequest {
     pub timeout_ms: Option<u64>,
 }
 
-struct HitCollector {
-    hit_lines: Vec<usize>, // 1-based line numbers
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AbortReason {
+    Timeout,
+    Cancelled,
 }
 
-impl Sink for HitCollector {
+fn check_abort(deadline: Instant, cancel: Option<&AtomicBool>) -> Option<AbortReason> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Some(AbortReason::Cancelled);
+    }
+    if Instant::now() > deadline {
+        return Some(AbortReason::Timeout);
+    }
+    None
+}
+
+fn format_timeout(timeout: Duration) -> String {
+    let ms = timeout.as_millis();
+    if ms < 1_000 {
+        format!("{ms}ms")
+    } else if ms.is_multiple_of(1_000) {
+        format!("{}s", ms / 1_000)
+    } else {
+        format!("{:.1}s", timeout.as_secs_f64())
+    }
+}
+
+fn abort_error(reason: AbortReason, timeout: Duration) -> HashlineError {
+    match reason {
+        AbortReason::Timeout => HashlineError::new(
+            ErrorCode::GrepTimeout,
+            format!(
+                "grep timed out after {}; narrow `path` or simplify `pattern` and retry.",
+                format_timeout(timeout)
+            ),
+        ),
+        AbortReason::Cancelled => {
+            HashlineError::new(ErrorCode::OpAborted, "grep was cancelled by the client.")
+        }
+    }
+}
+
+struct HitCollector<'a> {
+    hit_lines: Vec<usize>, // 1-based line numbers
+    deadline: Instant,
+    cancel: Option<&'a AtomicBool>,
+    abort_reason: Option<AbortReason>,
+    checks: usize,
+}
+
+impl<'a> HitCollector<'a> {
+    fn new(deadline: Instant, cancel: Option<&'a AtomicBool>) -> Self {
+        Self {
+            hit_lines: Vec::new(),
+            deadline,
+            cancel,
+            abort_reason: None,
+            checks: 0,
+        }
+    }
+
+    fn should_abort(&mut self) -> bool {
+        if self.cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            self.abort_reason = Some(AbortReason::Cancelled);
+            return true;
+        }
+        let n = self.checks;
+        self.checks = n.wrapping_add(1);
+        if (n == 0 || (n & 31) == 0) && Instant::now() > self.deadline {
+            self.abort_reason = Some(AbortReason::Timeout);
+            return true;
+        }
+        false
+    }
+}
+
+impl Sink for HitCollector<'_> {
     type Error = std::io::Error;
 
     fn matched(
@@ -46,6 +119,9 @@ impl Sink for HitCollector {
         _searcher: &grep_searcher::Searcher,
         mat: &SinkMatch<'_>,
     ) -> Result<bool, Self::Error> {
+        if self.should_abort() {
+            return Ok(false);
+        }
         if let Some(ln) = mat.line_number() {
             self.hit_lines.push(ln as usize);
         }
@@ -57,11 +133,22 @@ impl Sink for HitCollector {
         _searcher: &grep_searcher::Searcher,
         _ctx: &SinkContext<'_>,
     ) -> Result<bool, Self::Error> {
+        if self.should_abort() {
+            return Ok(false);
+        }
         Ok(true)
     }
 }
 
 pub fn execute_grep(engine: &HashlineEngine, req: &GrepRequest) -> HashlineResult<ToolOutput> {
+    execute_grep_with_cancel(engine, req, None)
+}
+
+pub fn execute_grep_with_cancel(
+    engine: &HashlineEngine,
+    req: &GrepRequest,
+    cancel: Option<&AtomicBool>,
+) -> HashlineResult<ToolOutput> {
     if req.pattern.is_empty() {
         return Err(HashlineError::new(
             ErrorCode::GrepFailed,
@@ -101,8 +188,16 @@ pub fn execute_grep(engine: &HashlineEngine, req: &GrepRequest) -> HashlineResul
     }
 
     let limit = if req.limit == 0 { 100 } else { req.limit };
-    let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(DEFAULT_GREP_TIMEOUT_MS));
+    let default_timeout_ms = engine
+        .config
+        .lock()
+        .map(|c| c.grep_timeout_ms)
+        .unwrap_or(DEFAULT_GREP_TIMEOUT_MS);
+    let timeout = Duration::from_millis(req.timeout_ms.unwrap_or(default_timeout_ms));
     let deadline = Instant::now() + timeout;
+    if let Some(reason) = check_abort(deadline, cancel) {
+        return Err(abort_error(reason, timeout));
+    }
 
     let mut candidate_files: Vec<PathBuf> = Vec::new();
     let mut partial_errors: Vec<String> = Vec::new();
@@ -121,14 +216,8 @@ pub fn execute_grep(engine: &HashlineEngine, req: &GrepRequest) -> HashlineResul
             .filter_entry(|entry| entry.file_name() != ".git");
 
         for entry_res in builder.build() {
-            if Instant::now() > deadline {
-                return Err(HashlineError::new(
-                    ErrorCode::GrepTimeout,
-                    format!(
-                        "grep timed out after {} seconds; narrow `path` or simplify `pattern` and retry.",
-                        timeout.as_secs()
-                    ),
-                ));
+            if let Some(reason) = check_abort(deadline, cancel) {
+                return Err(abort_error(reason, timeout));
             }
             match entry_res {
                 Ok(entry) => {
@@ -166,14 +255,8 @@ pub fn execute_grep(engine: &HashlineEngine, req: &GrepRequest) -> HashlineResul
     let mut lines_truncated = false;
 
     for file_path in candidate_files {
-        if Instant::now() > deadline {
-            return Err(HashlineError::new(
-                ErrorCode::GrepTimeout,
-                format!(
-                    "grep timed out after {} seconds; narrow `path` or simplify `pattern` and retry.",
-                    timeout.as_secs()
-                ),
-            ));
+        if let Some(reason) = check_abort(deadline, cancel) {
+            return Err(abort_error(reason, timeout));
         }
         if total_matches >= limit || total_rows >= MAX_GREP_ROWS || total_bytes >= MAX_GREP_BYTES {
             truncated = true;
@@ -191,10 +274,12 @@ pub fn execute_grep(engine: &HashlineEngine, req: &GrepRequest) -> HashlineResul
             continue;
         }
 
-        let mut collector = HitCollector {
-            hit_lines: Vec::new(),
-        };
-        if let Err(err) = searcher.search_path(&matcher, &file_path, &mut collector) {
+        let mut collector = HitCollector::new(deadline, cancel);
+        let search_res = searcher.search_path(&matcher, &file_path, &mut collector);
+        if let Some(reason) = collector.abort_reason {
+            return Err(abort_error(reason, timeout));
+        }
+        if let Err(err) = search_res {
             partial_errors.push(format!("{}: {err}", engine.host.display_path(&file_path)));
             continue;
         }
@@ -224,6 +309,12 @@ pub fn execute_grep(engine: &HashlineEngine, req: &GrepRequest) -> HashlineResul
         // Re-verify hits against `tf.lines` so BOM/CR/CRLF line indices align 1:1 with `read`.
         let mut hit_indices: Vec<usize> = Vec::new();
         for (idx, line) in tf.lines.iter().enumerate() {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(abort_error(AbortReason::Cancelled, timeout));
+            }
+            if (idx & 63) == 0 && Instant::now() > deadline {
+                return Err(abort_error(AbortReason::Timeout, timeout));
+            }
             if matcher.find(line.as_bytes()).ok().flatten().is_some() {
                 hit_indices.push(idx);
             }
@@ -280,6 +371,12 @@ pub fn execute_grep(engine: &HashlineEngine, req: &GrepRequest) -> HashlineResul
         let mut served_indices: Vec<usize> = Vec::new();
 
         for idx in selected_rows {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(abort_error(AbortReason::Cancelled, timeout));
+            }
+            if (total_rows & 63) == 0 && Instant::now() > deadline {
+                return Err(abort_error(AbortReason::Timeout, timeout));
+            }
             if total_rows >= MAX_GREP_ROWS {
                 truncated = true;
                 if !truncation_reasons.contains(&"rows") {
@@ -607,5 +704,76 @@ mod tests {
             .unwrap();
         assert!(row_text.contains("TARGET_WORD"));
         assert!(row_text.starts_with("..."));
+    }
+
+    #[test]
+    fn grep_aborts_on_timeout_and_cooperative_cancel_without_serving_partial_anchors() {
+        let ws = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let big = ws.path().join("big.txt");
+        let content = "alpha beta gamma delta epsilon\n".repeat(4_000);
+        fs::write(&big, content).unwrap();
+
+        let eng = HashlineEngine::open(
+            Some(ws.path().to_path_buf()),
+            None,
+            false,
+            Some(state.path()),
+            "grep-abort",
+        )
+        .unwrap();
+
+        // 1. Pre-set cancellation aborts immediately with E_OP_ABORTED and leaves anchors unserved.
+        let cancel = AtomicBool::new(true);
+        let cancel_err = execute_grep_with_cancel(
+            &eng,
+            &GrepRequest {
+                pattern: "alpha".into(),
+                path: None,
+                glob: None,
+                ignore_case: false,
+                literal: true,
+                context: 0,
+                limit: 100,
+                timeout_ms: Some(10_000),
+            },
+            Some(&cancel),
+        )
+        .unwrap_err();
+        assert_eq!(cancel_err.code, ErrorCode::OpAborted);
+        assert!(eng.registry.lock().unwrap().file_state(&big).is_none());
+
+        // 2. Zero-ms deadline triggers E_GREP_TIMEOUT with non-"0 seconds" ms formatting.
+        let timeout_err = execute_grep_with_cancel(
+            &eng,
+            &GrepRequest {
+                pattern: "alpha".into(),
+                path: None,
+                glob: None,
+                ignore_case: false,
+                literal: true,
+                context: 0,
+                limit: 100,
+                timeout_ms: Some(0),
+            },
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(timeout_err.code, ErrorCode::GrepTimeout);
+        assert!(timeout_err.message.contains("0ms"));
+        assert!(!timeout_err.message.contains("0 seconds"));
+
+        // 3. Direct HitCollector sink abort returns Ok(false) on cancel and timeout.
+        let cancel_sink = AtomicBool::new(false);
+        let mut collector =
+            HitCollector::new(Instant::now() + Duration::from_secs(10), Some(&cancel_sink));
+        assert!(!collector.should_abort());
+        cancel_sink.store(true, Ordering::Relaxed);
+        assert!(collector.should_abort());
+        assert_eq!(collector.abort_reason, Some(AbortReason::Cancelled));
+
+        let mut expired = HitCollector::new(Instant::now() - Duration::from_millis(1), None);
+        assert!(expired.should_abort());
+        assert_eq!(expired.abort_reason, Some(AbortReason::Timeout));
     }
 }

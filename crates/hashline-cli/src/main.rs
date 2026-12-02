@@ -162,6 +162,15 @@ async fn main() {
             .map(Some)
         }),
         Command::Grep(args) => open_engine(None).and_then(|eng| {
+            let effective_timeout_ms = args
+                .timeout_ms
+                .map(hashline_cli::config::clamp_grep_timeout_ms)
+                .unwrap_or_else(|| {
+                    eng.config
+                        .lock()
+                        .map(|c| c.grep_timeout_ms)
+                        .unwrap_or(hashline_cli::config::DEFAULT_GREP_TIMEOUT_MS)
+                });
             execute_grep(
                 &eng,
                 &GrepRequest {
@@ -172,7 +181,7 @@ async fn main() {
                     literal: args.literal,
                     context: args.context,
                     limit: args.limit,
-                    timeout_ms: None,
+                    timeout_ms: Some(effective_timeout_ms),
                 },
             )
             .map(Some)

@@ -1,6 +1,9 @@
+use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -8,11 +11,12 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::HashlineEngine;
 use crate::batch::{BatchRequest, execute_batch_with_warnings, parse_batch_value};
+use crate::config::{DEFAULT_GREP_TIMEOUT_MS, clamp_grep_timeout_ms};
 use crate::copy_move::{CopyMoveRequest, execute_copy, execute_move};
 use crate::edit::{InsertRequest, ReplaceRequest, execute_insert, execute_replace_with_warnings};
 use crate::error::{ContentBlock, ErrorCode, HashlineError, ToolOutput};
 use crate::fidelity::{RangeAliasTool, normalize_range_pair_args};
-use crate::grep::{GrepRequest, execute_grep};
+use crate::grep::{GrepRequest, execute_grep_with_cancel};
 use crate::outline::{OutlineRequest, execute_outline};
 use crate::read::{ReadRequest, execute_read};
 use crate::replace_match::{ReplaceMatchRequest, execute_replace_match_with_warnings};
@@ -59,20 +63,95 @@ struct ToolCallParams {
     arguments: Value,
 }
 
+fn request_id_key(id: &Value) -> Option<String> {
+    match id {
+        Value::Number(_) | Value::String(_) => serde_json::to_string(id).ok(),
+        _ => None,
+    }
+}
+
+fn handle_cancelled_notification(
+    server: &McpServer,
+    in_flight: &Mutex<HashMap<String, Arc<AtomicBool>>>,
+    params: &Value,
+) {
+    let Some(req_id) = params.get("requestId") else {
+        log_diag(
+            server,
+            "received notifications/cancelled without params.requestId; ignoring",
+        );
+        return;
+    };
+    let Some(key) = request_id_key(req_id) else {
+        log_diag(
+            server,
+            &format!(
+                "received notifications/cancelled with non-scalar requestId {req_id}; ignoring"
+            ),
+        );
+        return;
+    };
+    let reason = params
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("unspecified");
+    if let Ok(map) = in_flight.lock()
+        && let Some(flag) = map.get(&key)
+    {
+        flag.store(true, Ordering::Release);
+        log_diag(
+            server,
+            &format!(
+                "notifications/cancelled signalled in-flight request {key} (reason: {reason})"
+            ),
+        );
+    } else {
+        log_diag(
+            server,
+            &format!(
+                "notifications/cancelled for unknown/completed request {key} (reason: {reason}); ignoring"
+            ),
+        );
+    }
+}
+
 pub async fn run_stdio(engine: HashlineEngine, log_file: Option<PathBuf>) -> anyhow::Result<()> {
-    let server = McpServer { engine, log_file };
+    let server = Arc::new(McpServer { engine, log_file });
     log_diag(&server, "hashline mcp stdio server starting");
 
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let writer_task = tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some(response) = rx.recv().await {
+            if let Ok(encoded) = serde_json::to_string(&response) {
+                if stdout.write_all(encoded.as_bytes()).await.is_err() {
+                    break;
+                }
+                if stdout.write_all(b"\n").await.is_err() {
+                    break;
+                }
+                if stdout.flush().await.is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    let in_flight: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
+    let tool_serial_lock = Arc::new(tokio::sync::Mutex::new(()));
+    let mut tasks = tokio::task::JoinSet::new();
+
     let stdin = tokio::io::stdin();
-    let mut stdout = tokio::io::stdout();
     let mut reader = BufReader::new(stdin);
     let mut line = String::new();
 
     loop {
         line.clear();
         let bytes = reader.read_line(&mut line).await?;
+        while tasks.try_join_next().is_some() {}
         if bytes == 0 {
-            log_diag(&server, "stdin closed; shutting down cleanly");
+            log_diag(&server, "stdin closed; draining in-flight requests");
             break;
         }
         let trimmed = line.trim().trim_start_matches('\u{FEFF}');
@@ -80,14 +159,115 @@ pub async fn run_stdio(engine: HashlineEngine, log_file: Option<PathBuf>) -> any
             continue;
         }
 
-        if let Some(response) = handle_raw_message(&server, trimmed) {
-            let encoded = serde_json::to_string(&response)?;
-            stdout.write_all(encoded.as_bytes()).await?;
-            stdout.write_all(b"\n").await?;
-            stdout.flush().await?;
+        let req: JsonRpcRequest = match serde_json::from_str(trimmed) {
+            Ok(r) => r,
+            Err(err) => {
+                log_diag(&server, &format!("malformed JSON-RPC request: {err}"));
+                let _ = tx.send(error_response(
+                    Value::Null,
+                    -32700,
+                    format!("Parse error: {err}"),
+                ));
+                continue;
+            }
+        };
+
+        let Some(id) = req.id else {
+            if req.method == "notifications/cancelled" {
+                handle_cancelled_notification(&server, &in_flight, &req.params);
+            }
+            continue;
+        };
+
+        match req.method.as_str() {
+            "initialize" => {
+                let _ = tx.send(handle_initialize(id, &req.params));
+            }
+            "ping" => {
+                let _ = tx.send(ok_response(id, json!({})));
+            }
+            "tools/list" => {
+                let _ = tx.send(handle_tools_list(&server, id));
+            }
+            "tools/call" => {
+                let cancel = Arc::new(AtomicBool::new(false));
+                let id_key = request_id_key(&id);
+                if let Some(ref key) = id_key
+                    && let Ok(mut map) = in_flight.lock()
+                {
+                    map.insert(key.clone(), Arc::clone(&cancel));
+                }
+
+                let is_grep = req.params.get("name").and_then(Value::as_str) == Some("grep");
+                let srv = Arc::clone(&server);
+                let in_flight_ref = Arc::clone(&in_flight);
+                let tx_ref = tx.clone();
+                let serial = Arc::clone(&tool_serial_lock);
+                let params = req.params;
+
+                tasks.spawn(async move {
+                    let _serial_guard = if is_grep {
+                        None
+                    } else {
+                        Some(serial.lock().await)
+                    };
+
+                    let response = if cancel.load(Ordering::Acquire) {
+                        None
+                    } else {
+                        let srv_inner = Arc::clone(&srv);
+                        let cancel_inner = Arc::clone(&cancel);
+                        let id_inner = id.clone();
+                        tokio::task::spawn_blocking(move || {
+                            handle_tools_call_with_cancel(
+                                &srv_inner,
+                                id_inner,
+                                params,
+                                Some(&cancel_inner),
+                            )
+                        })
+                        .await
+                        .ok()
+                    };
+
+                    if let Some(ref key) = id_key
+                        && let Ok(mut map) = in_flight_ref.lock()
+                        && map
+                            .get(key)
+                            .is_some_and(|existing| Arc::ptr_eq(existing, &cancel))
+                    {
+                        map.remove(key);
+                    }
+
+                    if cancel.load(Ordering::Acquire) {
+                        log_diag(
+                            &srv,
+                            &format!(
+                                "request {id} cancelled; suppressing stdout response per MCP 2025-03-26"
+                            ),
+                        );
+                        return;
+                    }
+
+                    if let Some(resp) = response {
+                        let _ = tx_ref.send(resp);
+                    }
+                });
+            }
+            other => {
+                let _ = tx.send(error_response(
+                    id,
+                    -32601,
+                    format!("Method not found: {other}"),
+                ));
+            }
         }
     }
 
+    while tasks.join_next().await.is_some() {}
+    drop(tx);
+    let _ = writer_task.await;
+    log_diag(&server, "hashline mcp stdio server stopped cleanly");
     Ok(())
 }
 
@@ -290,7 +470,8 @@ fn handle_tools_list(server: &McpServer, id: Value) -> Value {
                     "ignoreCase": { "type": "boolean" },
                     "literal": { "type": "boolean" },
                     "context": { "type": "integer", "minimum": 0 },
-                    "limit": { "type": "integer", "minimum": 1 }
+                    "limit": { "type": "integer", "minimum": 1 },
+                    "timeoutMs": { "type": "integer", "minimum": 500, "maximum": 300000, "description": "Optional search timeout in milliseconds (overrides config `grepTimeoutMs`)." }
                 },
                 "required": ["pattern"],
                 "additionalProperties": false
@@ -352,6 +533,15 @@ fn handle_tools_list(server: &McpServer, id: Value) -> Value {
 }
 
 fn handle_tools_call(server: &McpServer, id: Value, params: Value) -> Value {
+    handle_tools_call_with_cancel(server, id, params, None)
+}
+
+fn handle_tools_call_with_cancel(
+    server: &McpServer,
+    id: Value,
+    params: Value,
+    cancel: Option<&AtomicBool>,
+) -> Value {
     let parsed: ToolCallParams = match serde_json::from_value(params) {
         Ok(p) => p,
         Err(err) => {
@@ -360,12 +550,12 @@ fn handle_tools_call(server: &McpServer, id: Value, params: Value) -> Value {
     };
 
     let args = parsed.arguments;
-    let strict_input = server
+    let (strict_input, default_grep_timeout_ms) = server
         .engine
         .config
         .lock()
-        .map(|c| c.strict_input)
-        .unwrap_or(false);
+        .map(|c| (c.strict_input, c.grep_timeout_ms))
+        .unwrap_or((false, DEFAULT_GREP_TIMEOUT_MS));
     let res = match parsed.name.as_str() {
         "read" => parse_read_args(&args).and_then(|r| execute_read(&server.engine, &r)),
         "outline" => parse_outline_args(&args).and_then(|r| execute_outline(&server.engine, &r)),
@@ -376,7 +566,8 @@ fn handle_tools_call(server: &McpServer, id: Value, params: Value) -> Value {
         "insert" => parse_insert_args(&args).and_then(|r| execute_insert(&server.engine, &r)),
         "copy" => parse_copy_move_args(&args).and_then(|r| execute_copy(&server.engine, &r)),
         "move" => parse_copy_move_args(&args).and_then(|r| execute_move(&server.engine, &r)),
-        "grep" => parse_grep_args(&args).and_then(|r| execute_grep(&server.engine, &r)),
+        "grep" => parse_grep_args(&args, default_grep_timeout_ms)
+            .and_then(|r| execute_grep_with_cancel(&server.engine, &r, cancel)),
         "write" => parse_write_args(&args).and_then(|r| execute_write(&server.engine, &r)),
         "batch" => parse_batch_args(&args, strict_input)
             .and_then(|(r, w)| execute_batch_with_warnings(&server.engine, &r, &w)),
@@ -563,7 +754,19 @@ fn parse_copy_move_args(args: &Value) -> Result<CopyMoveRequest, HashlineError> 
     })
 }
 
-fn parse_grep_args(args: &Value) -> Result<GrepRequest, HashlineError> {
+fn parse_grep_args(args: &Value, default_timeout_ms: u64) -> Result<GrepRequest, HashlineError> {
+    let timeout_ms = match args.get("timeoutMs") {
+        None | Some(Value::Null) => Some(clamp_grep_timeout_ms(default_timeout_ms)),
+        Some(v) => {
+            let raw = v.as_u64().ok_or_else(|| {
+                HashlineError::new(
+                    ErrorCode::BadShape,
+                    "`timeoutMs` must be a non-negative integer in milliseconds.",
+                )
+            })?;
+            Some(clamp_grep_timeout_ms(raw))
+        }
+    };
     Ok(GrepRequest {
         pattern: req_str(args, "pattern")?,
         path: opt_str(args, "path"),
@@ -586,7 +789,7 @@ fn parse_grep_args(args: &Value) -> Result<GrepRequest, HashlineError> {
             .and_then(Value::as_u64)
             .map(|n| n as usize)
             .unwrap_or(100),
-        timeout_ms: None,
+        timeout_ms,
     })
 }
 
@@ -916,5 +1119,60 @@ mod tests {
                 .unwrap()
                 .contains("let gamma = 3;\n")
         );
+    }
+
+    #[test]
+    fn mcp_exposes_grep_timeout_schema_clamps_override_and_handles_cancel_registry() {
+        let ws = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        fs::write(ws.path().join("item.rs"), "fn alpha() {}\n").unwrap();
+        let srv = test_server(&ws, &state);
+
+        let list =
+            handle_raw_message(&srv, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).unwrap();
+        let tools = list["result"]["tools"].as_array().unwrap();
+        let grep_schema = tools.iter().find(|t| t["name"] == "grep").unwrap();
+        assert_eq!(
+            grep_schema["inputSchema"]["properties"]["timeoutMs"]["minimum"],
+            500
+        );
+        assert_eq!(
+            grep_schema["inputSchema"]["properties"]["timeoutMs"]["maximum"],
+            300000
+        );
+
+        // parse_grep_args uses config default when omitted and clamps per-call overrides.
+        let req_default = parse_grep_args(&json!({"pattern": "alpha"}), 15_000).unwrap();
+        assert_eq!(req_default.timeout_ms, Some(15_000));
+        let req_low =
+            parse_grep_args(&json!({"pattern": "alpha", "timeoutMs": 10}), 15_000).unwrap();
+        assert_eq!(req_low.timeout_ms, Some(500));
+        let req_high =
+            parse_grep_args(&json!({"pattern": "alpha", "timeoutMs": 999_999}), 15_000).unwrap();
+        assert_eq!(req_high.timeout_ms, Some(300_000));
+        let req_bad =
+            parse_grep_args(&json!({"pattern": "alpha", "timeoutMs": "fast"}), 15_000).unwrap_err();
+        assert_eq!(req_bad.code, ErrorCode::BadShape);
+
+        // Canonical requestId matching distinguishes integer 42 vs string "42".
+        let in_flight: Mutex<HashMap<String, Arc<AtomicBool>>> = Mutex::new(HashMap::new());
+        let flag_int = Arc::new(AtomicBool::new(false));
+        let flag_str = Arc::new(AtomicBool::new(false));
+        {
+            let mut m = in_flight.lock().unwrap();
+            m.insert(request_id_key(&json!(42)).unwrap(), Arc::clone(&flag_int));
+            m.insert(request_id_key(&json!("42")).unwrap(), Arc::clone(&flag_str));
+        }
+        handle_cancelled_notification(
+            &srv,
+            &in_flight,
+            &json!({"requestId": 42, "reason": "stop int"}),
+        );
+        assert!(flag_int.load(Ordering::Acquire));
+        assert!(!flag_str.load(Ordering::Acquire));
+
+        // Unknown requestId is ignored cleanly.
+        handle_cancelled_notification(&srv, &in_flight, &json!({"requestId": 999}));
+        assert!(!flag_str.load(Ordering::Acquire));
     }
 }

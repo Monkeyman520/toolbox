@@ -289,3 +289,111 @@ fn cli_batch_supports_range_alias_recovery_and_misdirected_replace_guidance() {
             .contains("replace_match")
     );
 }
+
+#[test]
+fn cli_config_sets_clamps_and_resets_auto_read_all_max_bytes() {
+    let bin = env!("CARGO_BIN_EXE_hashline");
+    let state = TempDir::new().unwrap();
+
+    // Set below min -> clamps to 204800 (200 KiB)
+    let out_low = Command::new(bin)
+        .args([
+            "--state-dir",
+            state.path().to_str().unwrap(),
+            "config",
+            "--set",
+            "autoReadAllMaxBytes=1024",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_low.status.success());
+    let v_low: Value = serde_json::from_slice(&out_low.stdout).unwrap();
+    assert_eq!(v_low["autoReadAllMaxBytes"], 204_800);
+
+    // Set above max -> clamps to 2097152 (2 MiB)
+    let out_high = Command::new(bin)
+        .args([
+            "--state-dir",
+            state.path().to_str().unwrap(),
+            "config",
+            "--set",
+            "autoReadAllMaxBytes=9999999",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_high.status.success());
+    let v_high: Value = serde_json::from_slice(&out_high.stdout).unwrap();
+    assert_eq!(v_high["autoReadAllMaxBytes"], 2_097_152);
+
+    // Reset via `default` -> null
+    let out_default = Command::new(bin)
+        .args([
+            "--state-dir",
+            state.path().to_str().unwrap(),
+            "config",
+            "--set",
+            "autoReadAllMaxBytes=default",
+        ])
+        .output()
+        .unwrap();
+    assert!(out_default.status.success());
+    let v_def: Value = serde_json::from_slice(&out_default.stdout).unwrap();
+    assert!(v_def["autoReadAllMaxBytes"].is_null());
+}
+
+#[test]
+fn cli_config_grep_timeout_ms_and_grep_timeout_flag() {
+    let bin = env!("CARGO_BIN_EXE_hashline");
+    let ws = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    fs::write(ws.path().join("sample.rs"), "fn needle_target() {}\n").unwrap();
+
+    // Config clamping: below 500 -> 500, above 300000 -> 300000
+    let low = Command::new(bin)
+        .args([
+            "--state-dir",
+            state.path().to_str().unwrap(),
+            "config",
+            "--set",
+            "grepTimeoutMs=10",
+        ])
+        .output()
+        .unwrap();
+    assert!(low.status.success());
+    let v_low: Value = serde_json::from_slice(&low.stdout).unwrap();
+    assert_eq!(v_low["grepTimeoutMs"], 500);
+
+    let high = Command::new(bin)
+        .args([
+            "--state-dir",
+            state.path().to_str().unwrap(),
+            "config",
+            "--set",
+            "grepTimeoutMs=999999",
+        ])
+        .output()
+        .unwrap();
+    assert!(high.status.success());
+    let v_high: Value = serde_json::from_slice(&high.stdout).unwrap();
+    assert_eq!(v_high["grepTimeoutMs"], 300_000);
+
+    // CLI `hashline grep --timeout-ms` succeeds cleanly.
+    let grep_out = Command::new(bin)
+        .args([
+            "--cwd",
+            ws.path().to_str().unwrap(),
+            "--state-dir",
+            state.path().to_str().unwrap(),
+            "--json",
+            "grep",
+            "--timeout-ms",
+            "500",
+            "needle_target",
+        ])
+        .output()
+        .unwrap();
+    assert!(grep_out.status.success());
+    let gv: Value = serde_json::from_slice(&grep_out.stdout).unwrap();
+    assert_eq!(gv["ok"], true);
+    assert_eq!(gv["matches"], 1);
+}

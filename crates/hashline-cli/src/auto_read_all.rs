@@ -213,7 +213,7 @@ fn file_priority(rel: &str, dirty: &HashSet<String>) -> u8 {
 /// Build an optional `autoReadAll` anchor attachment string for `SessionStart` injection.
 /// Returns `Ok(None)` when `autoReadAll == Off` or when `autoReadAllRequireGit` is true outside a git repo.
 pub fn build_auto_read_all_injection(engine: &HashlineEngine) -> HashlineResult<Option<String>> {
-    let (mode, require_git, custom_ignores) = engine
+    let (mode, require_git, custom_ignores, max_bytes_override) = engine
         .config
         .lock()
         .map(|c| {
@@ -221,9 +221,15 @@ pub fn build_auto_read_all_injection(engine: &HashlineEngine) -> HashlineResult<
                 c.auto_read_all,
                 c.auto_read_all_require_git,
                 c.auto_read_all_ignore.clone(),
+                c.auto_read_all_max_bytes.map(|b| {
+                    b.clamp(
+                        crate::config::MIN_AUTO_READ_ALL_MAX_BYTES,
+                        crate::config::MAX_AUTO_READ_ALL_MAX_BYTES,
+                    )
+                }),
             )
         })
-        .unwrap_or((AutoReadAllMode::Off, true, Vec::new()));
+        .unwrap_or((AutoReadAllMode::Off, true, Vec::new(), None));
 
     if mode == AutoReadAllMode::Off {
         return Ok(None);
@@ -279,8 +285,8 @@ pub fn build_auto_read_all_injection(engine: &HashlineEngine) -> HashlineResult<
     });
 
     let total_budget = match mode {
-        AutoReadAllMode::Full => FULL_MODE_MAX_BYTES,
-        AutoReadAllMode::Outline => DEFAULT_OUTLINE_BUDGET_BYTES,
+        AutoReadAllMode::Full => max_bytes_override.unwrap_or(FULL_MODE_MAX_BYTES),
+        AutoReadAllMode::Outline => max_bytes_override.unwrap_or(DEFAULT_OUTLINE_BUDGET_BYTES),
         AutoReadAllMode::Off => return Ok(None),
     };
     let per_dir_cap = (total_budget * 2) / 5; // 40% fairness cap per top-level directory
@@ -462,5 +468,87 @@ mod tests {
         let out_full = build_auto_read_all_injection(&eng).unwrap().unwrap();
         assert!(out_full.contains("=== main.rs ==="));
         assert!(out_full.contains("│pub fn main() {}"));
+    }
+
+    #[test]
+    fn honors_configurable_auto_read_all_max_bytes_and_scales_per_dir_cap() {
+        let ws = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        fs::create_dir(ws.path().join(".git")).unwrap();
+
+        // Create 3 top-level directories, each with 3 files of ~45 KiB (~405 KiB total).
+        // Under default full mode (2 MiB, 800 KiB per dir) all 9 files attach.
+        // Under autoReadAllMaxBytes = 204800 (200 KiB, 81920 B per dir), only 1-2 files per dir fit
+        // and overflow files are listed in `[Not attached due to budget: ...]`.
+        let payload = "pub fn demo_line() -> usize { 42 }\n".repeat(1300); // ~45.5 KiB per file
+        for dir_name in ["alpha", "beta", "gamma"] {
+            let sub = ws.path().join(dir_name);
+            fs::create_dir(&sub).unwrap();
+            for i in 1..=3 {
+                fs::write(sub.join(format!("f{i}.rs")), &payload).unwrap();
+            }
+        }
+
+        let eng = HashlineEngine::open(
+            Some(ws.path().to_path_buf()),
+            None,
+            false,
+            Some(state.path()),
+            "ara-budget",
+        )
+        .unwrap();
+
+        // Default full mode (autoReadAllMaxBytes == None -> 2 MiB) attaches all 9 files.
+        eng.update_config_kv(&["autoReadAll=full".into()], false)
+            .unwrap();
+        let full_default = build_auto_read_all_injection(&eng).unwrap().unwrap();
+        assert!(full_default.contains("attached 9 file(s)"));
+        assert!(!full_default.contains("[Not attached due to budget:"));
+
+        // Explicit 200 KiB budget caps total output and scales 40% per-dir cap (81,920 bytes).
+        let cfg = eng
+            .update_config_kv(&["autoReadAllMaxBytes=204800".into()], false)
+            .unwrap();
+        assert_eq!(cfg.auto_read_all_max_bytes, Some(204_800));
+        let full_capped = build_auto_read_all_injection(&eng).unwrap().unwrap();
+        assert!(full_capped.contains("[Not attached due to budget:"));
+        assert!(!full_capped.contains("attached 9 file(s)"));
+        // Each dir has 45.5 KiB files (+ 6-byte anchors/line => ~53 KiB rendered per file).
+        // 40% of 204,800 = 81,920 bytes, so at most 2 files per dir, and total <= ~200 KiB.
+        assert!(full_capped.len() < 230 * 1024);
+
+        // Outline mode also honors autoReadAllMaxBytes when set.
+        // Create large outline-heavy files across dirs to verify outline truncation under 200 KiB.
+        let mut outline_src = String::new();
+        for i in 0..800 {
+            outline_src.push_str(&format!("pub fn func_symbol_{i}() {{}}\n"));
+        }
+        for dir_name in ["alpha", "beta", "gamma"] {
+            let sub = ws.path().join(dir_name);
+            for i in 1..=3 {
+                fs::write(sub.join(format!("o{i}.rs")), &outline_src).unwrap();
+            }
+        }
+        eng.update_config_kv(&["autoReadAll=outline".into()], false)
+            .unwrap();
+        let outline_capped = build_auto_read_all_injection(&eng).unwrap().unwrap();
+        assert!(outline_capped.contains("auto-read-all (outline)"));
+        assert!(outline_capped.len() < 230 * 1024);
+
+        // Resetting with `default` / `none` / `null` restores None (2 MiB full default).
+        for reset_val in ["default", "none", "null", ""] {
+            eng.update_config_kv(&["autoReadAllMaxBytes=300000".into()], false)
+                .unwrap();
+            let cleared = eng
+                .update_config_kv(&[format!("autoReadAllMaxBytes={reset_val}")], false)
+                .unwrap();
+            assert_eq!(cleared.auto_read_all_max_bytes, None);
+        }
+
+        // Invalid non-integer fails with ErrorCode::Config.
+        let err = eng
+            .update_config_kv(&["autoReadAllMaxBytes=notanumber".into()], false)
+            .unwrap_err();
+        assert_eq!(err.code, crate::error::ErrorCode::Config);
     }
 }

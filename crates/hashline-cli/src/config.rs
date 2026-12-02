@@ -6,6 +6,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{ErrorCode, HashlineError, HashlineResult};
 
+pub const MIN_AUTO_READ_ALL_MAX_BYTES: usize = 200 * 1024;
+pub const MAX_AUTO_READ_ALL_MAX_BYTES: usize = 2 * 1024 * 1024;
+pub const MIN_GREP_TIMEOUT_MS: u64 = 500;
+pub const MAX_GREP_TIMEOUT_MS: u64 = 300_000;
+pub const DEFAULT_GREP_TIMEOUT_MS: u64 = 10_000;
+
+pub const fn clamp_grep_timeout_ms(ms: u64) -> u64 {
+    if ms < MIN_GREP_TIMEOUT_MS {
+        MIN_GREP_TIMEOUT_MS
+    } else if ms > MAX_GREP_TIMEOUT_MS {
+        MAX_GREP_TIMEOUT_MS
+    } else {
+        ms
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 #[derive(Default)]
@@ -39,6 +54,8 @@ pub struct Config {
     pub auto_read_all_require_git: bool,
     #[serde(default)]
     pub auto_read_all_ignore: Vec<String>,
+    #[serde(default)]
+    pub auto_read_all_max_bytes: Option<usize>,
     #[serde(default = "default_true")]
     pub anchor_grep_enabled: bool,
     #[serde(default = "default_true")]
@@ -55,6 +72,8 @@ pub struct Config {
     pub diff_context_lines: usize,
     #[serde(default = "default_undo_retention_days")]
     pub undo_retention_days: u32,
+    #[serde(default = "default_grep_timeout_ms")]
+    pub grep_timeout_ms: u64,
 }
 
 const fn default_true() -> bool {
@@ -69,6 +88,10 @@ const fn default_undo_retention_days() -> u32 {
     30
 }
 
+const fn default_grep_timeout_ms() -> u64 {
+    DEFAULT_GREP_TIMEOUT_MS
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -77,6 +100,7 @@ impl Default for Config {
             auto_read_all: AutoReadAllMode::Off,
             auto_read_all_require_git: true,
             auto_read_all_ignore: Vec::new(),
+            auto_read_all_max_bytes: None,
             anchor_grep_enabled: true,
             copy_move_enabled: true,
             replace_match_enabled: true,
@@ -85,6 +109,7 @@ impl Default for Config {
             strict_input: false,
             diff_context_lines: 1,
             undo_retention_days: 30,
+            grep_timeout_ms: DEFAULT_GREP_TIMEOUT_MS,
         }
     }
 }
@@ -93,6 +118,11 @@ impl Config {
     pub fn clamp(&mut self) {
         self.diff_context_lines = self.diff_context_lines.min(10);
         self.undo_retention_days = self.undo_retention_days.min(3650);
+        if let Some(max_bytes) = self.auto_read_all_max_bytes {
+            self.auto_read_all_max_bytes =
+                Some(max_bytes.clamp(MIN_AUTO_READ_ALL_MAX_BYTES, MAX_AUTO_READ_ALL_MAX_BYTES));
+        }
+        self.grep_timeout_ms = clamp_grep_timeout_ms(self.grep_timeout_ms);
     }
 }
 
@@ -268,5 +298,75 @@ mod tests {
         let (recovered, corrupted) = load_config(dir.path()).unwrap();
         assert!(corrupted);
         assert!(!recovered.strict_input);
+    }
+
+    #[test]
+    fn auto_read_all_max_bytes_defaults_none_and_clamps_bounds() {
+        let dir = TempDir::new().unwrap();
+
+        // Legacy JSON without autoReadAllMaxBytes deserializes cleanly as None.
+        fs::write(config_path(dir.path()), r#"{"autoReadAll":"outline"}"#).unwrap();
+        let (legacy, corrupted) = load_config(dir.path()).unwrap();
+        assert!(!corrupted);
+        assert_eq!(legacy.auto_read_all, AutoReadAllMode::Outline);
+        assert_eq!(legacy.auto_read_all_max_bytes, None);
+
+        // Below minimum clamps to 200 KiB.
+        let low = Config {
+            auto_read_all_max_bytes: Some(1024),
+            ..Default::default()
+        };
+        save_config(dir.path(), &low).unwrap();
+        let (loaded_low, _) = load_config(dir.path()).unwrap();
+        assert_eq!(
+            loaded_low.auto_read_all_max_bytes,
+            Some(MIN_AUTO_READ_ALL_MAX_BYTES)
+        );
+
+        // Above maximum clamps to 2 MiB.
+        let high = Config {
+            auto_read_all_max_bytes: Some(10 * 1024 * 1024),
+            ..Default::default()
+        };
+        save_config(dir.path(), &high).unwrap();
+        let (loaded_high, _) = load_config(dir.path()).unwrap();
+        assert_eq!(
+            loaded_high.auto_read_all_max_bytes,
+            Some(MAX_AUTO_READ_ALL_MAX_BYTES)
+        );
+
+        // In-range value roundtrips unchanged.
+        let mid = Config {
+            auto_read_all_max_bytes: Some(512 * 1024),
+            ..Default::default()
+        };
+        save_config(dir.path(), &mid).unwrap();
+        let (loaded_mid, _) = load_config(dir.path()).unwrap();
+        assert_eq!(loaded_mid.auto_read_all_max_bytes, Some(512 * 1024));
+    }
+
+    #[test]
+    fn grep_timeout_ms_defaults_to_10s_and_clamps_bounds() {
+        let dir = TempDir::new().unwrap();
+
+        fs::write(config_path(dir.path()), r#"{}"#).unwrap();
+        let (legacy, _) = load_config(dir.path()).unwrap();
+        assert_eq!(legacy.grep_timeout_ms, DEFAULT_GREP_TIMEOUT_MS);
+
+        let low = Config {
+            grep_timeout_ms: 10,
+            ..Default::default()
+        };
+        save_config(dir.path(), &low).unwrap();
+        let (loaded_low, _) = load_config(dir.path()).unwrap();
+        assert_eq!(loaded_low.grep_timeout_ms, MIN_GREP_TIMEOUT_MS);
+
+        let high = Config {
+            grep_timeout_ms: 999_999,
+            ..Default::default()
+        };
+        save_config(dir.path(), &high).unwrap();
+        let (loaded_high, _) = load_config(dir.path()).unwrap();
+        assert_eq!(loaded_high.grep_timeout_ms, MAX_GREP_TIMEOUT_MS);
     }
 }
