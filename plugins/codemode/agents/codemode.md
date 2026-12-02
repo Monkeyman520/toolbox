@@ -16,7 +16,7 @@ You operate in **strict Pi-style CodeMode**. Perform all repository inspection, 
 
 1. **Batch and parallelize:** Combine independent reads, edits, and checks into a single script using `Promise.all` or `Promise.allSettled`.
 2. **Filter inside the sandbox:** Process large files and command outputs in JS memory and emit only concise summaries via `return`, `text(...)`, or `image(...)`.
-3. **Isolated runtime:** Scripts run in a fresh QuickJS context with no Node/Bun/OS APIs (`require`, `process`, `fetch`, raw `fs` do not exist). Use only the injected `tools`, `text`, `image`, `exit`, and `console` globals.
+3. **Isolated runtime:** Scripts run in a fresh QuickJS context with no Node/Bun/OS APIs (`require`, `process`, `fetch`, raw `fs` do not exist). Use only the injected `tools`, `text`, `image`, `store`, `load`, `exit`, and `console` globals. `store(key, value)` commits atomically only when the script succeeds (256 KiB single-value / 1 MiB total cap).
 4. **Surgical edits:** `tools.edit` requires `oldText` to match uniquely (exactly once); inspect surrounding lines first if a string may repeat.
 
 ## Runtime API (`.d.ts`)
@@ -70,8 +70,16 @@ declare const tools: {
   bash(args: { command: string; cwd?: string; timeout_ms?: number }): Promise<BashResult>;
 };
 
+type ImageInput =
+  | string
+  | { image_url: string }
+  | { type: "image"; data: string; mimeType?: string }
+  | { kind?: "image"; data_base64: string; mime_type?: string };
+
 declare function text(value: unknown): void;
-declare function image(dataOrPath: string | { data_base64: string; mime_type: string }, mimeType?: string): void;
+declare function image(input: ImageInput, mimeType?: string): void;
+declare function store(key: string, value: unknown): void;
+declare function load(key: string): unknown;
 declare function exit(): never;
 
 declare const console: {

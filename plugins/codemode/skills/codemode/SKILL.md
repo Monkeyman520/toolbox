@@ -28,8 +28,16 @@ declare const tools: {
   bash(args: { command: string; cwd?: string; timeout_ms?: number }): Promise<{ output: string; exit_code: number; truncated: boolean; wall_time_seconds: number; full_output_path?: string; full_output_error?: string }>;
 };
 
+type ImageInput =
+  | string
+  | { image_url: string }
+  | { type: "image"; data: string; mimeType?: string }
+  | { kind?: "image"; data_base64: string; mime_type?: string };
+
 declare function text(value: unknown): void;
-declare function image(dataOrPath: string | { data_base64: string; mime_type: string }, mimeType?: string): void;
+declare function image(input: ImageInput, mimeType?: string): void;
+declare function store(key: string, value: unknown): void;
+declare function load(key: string): unknown;
 declare function exit(): never;
 declare const console: {
   debug(...args: unknown[]): void;
