@@ -155,6 +155,19 @@ pub enum InstallScope {
     Workspace,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum BinaryMode {
+    /// Auto-detect `mise` installs and bind to stable shims; otherwise use current executable
+    #[default]
+    Auto,
+    /// Strictly resolve and bind the `mise` shim path (errors with `mise reshim` hint if missing)
+    Shim,
+    /// Write the bare `codemode` command name so the host resolves it from PATH
+    Command,
+    /// Always write the absolute `current_exe()` path
+    Exact,
+}
+
 #[derive(Debug, Clone, Args)]
 pub struct InstallArgs {
     /// Target installation scope
@@ -165,9 +178,13 @@ pub struct InstallArgs {
     #[arg(long)]
     pub target_dir: Option<PathBuf>,
 
-    /// Explicit path to the `codemode` executable written into mcp_config.json and hooks.json
+    /// Explicit path to the `codemode` executable written into mcp_config.json and hooks.json (overrides --binary-mode)
     #[arg(long)]
     pub binary: Option<PathBuf>,
+
+    /// Strategy used to resolve the `codemode` executable path written into plugin configs
+    #[arg(long, value_enum, default_value_t = BinaryMode::Auto)]
+    pub binary_mode: BinaryMode,
 
     /// Enable the strict PreToolUse hook immediately in hooks.json (default: disabled)
     #[arg(long, default_value_t = false)]

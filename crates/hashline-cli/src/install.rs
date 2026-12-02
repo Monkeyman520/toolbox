@@ -5,7 +5,8 @@ use serde_json::{Map, Value, json};
 use toml_edit::{Array, DocumentMut, Item, Table, value};
 
 use crate::cli::{
-    HostTarget, InstallArgs, InstallScope, PrintConfigArgs, PrintHostTarget, UninstallArgs,
+    BinaryMode, HostTarget, InstallArgs, InstallScope, PrintConfigArgs, PrintHostTarget,
+    UninstallArgs,
 };
 use crate::config::home_dir;
 use crate::error::{ErrorCode, HashlineError, HashlineResult, TOOL_NAMES};
@@ -15,6 +16,7 @@ const PLUGIN_JSON_TEMPLATE: &str = include_str!("../../../plugins/hashline/plugi
 const AGENT_MD_TEMPLATE: &str = include_str!("../../../plugins/hashline/agents/hashline.md");
 const SKILL_MD_TEMPLATE: &str = include_str!("../../../plugins/hashline/skills/hashline/SKILL.md");
 const RULES_MD_TEMPLATE: &str = include_str!("../../../plugins/hashline/rules/AGENTS.md");
+const BIN_STEM: &str = "hashline";
 
 #[derive(Debug, Clone)]
 pub struct InstallReport {
@@ -24,16 +26,233 @@ pub struct InstallReport {
     pub notes: Vec<String>,
 }
 
-fn resolve_binary(explicit: Option<&Path>) -> HashlineResult<PathBuf> {
-    match explicit {
-        Some(p) => Ok(p.to_path_buf()),
-        None => std::env::current_exe().map_err(|err| {
-            HashlineError::new(
-                ErrorCode::Access,
-                format!("Failed to resolve current hashline executable: {err}"),
-            )
-        }),
+#[derive(Debug, Clone, Default)]
+struct MiseEnv {
+    mise_data_dir: Option<PathBuf>,
+    local_app_data: Option<PathBuf>,
+    xdg_data_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+}
+
+impl MiseEnv {
+    fn from_process() -> Self {
+        Self {
+            mise_data_dir: non_empty_env_path("MISE_DATA_DIR"),
+            local_app_data: non_empty_env_path("LOCALAPPDATA"),
+            xdg_data_home: non_empty_env_path("XDG_DATA_HOME"),
+            home: home_dir(),
+        }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedBinary {
+    pub path: PathBuf,
+    pub mode_label: &'static str,
+    pub warning: Option<String>,
+}
+
+fn non_empty_env_path(key: &str) -> Option<PathBuf> {
+    std::env::var_os(key)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn mise_data_dir(env: &MiseEnv, is_windows: bool) -> Option<PathBuf> {
+    if let Some(dir) = &env.mise_data_dir {
+        return Some(dir.clone());
+    }
+    if is_windows {
+        env.local_app_data
+            .as_ref()
+            .map(|d| d.join("mise"))
+            .or_else(|| {
+                env.home
+                    .as_ref()
+                    .map(|h| h.join("AppData").join("Local").join("mise"))
+            })
+    } else {
+        env.xdg_data_home
+            .as_ref()
+            .map(|d| d.join("mise"))
+            .or_else(|| {
+                env.home
+                    .as_ref()
+                    .map(|h| h.join(".local").join("share").join("mise"))
+            })
+    }
+}
+
+fn normalize_path_segments(path: &Path, is_windows: bool) -> Vec<String> {
+    let raw = path.to_string_lossy();
+    let trimmed = if is_windows {
+        raw.strip_prefix(r"\\?\UNC\")
+            .map(|rest| format!(r"\\{rest}"))
+            .or_else(|| raw.strip_prefix(r"\\?\").map(ToOwned::to_owned))
+            .unwrap_or_else(|| raw.into_owned())
+    } else {
+        raw.into_owned()
+    };
+
+    trimmed
+        .split(['/', '\\'])
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .map(|seg| {
+            if is_windows {
+                seg.to_ascii_lowercase()
+            } else {
+                seg.to_string()
+            }
+        })
+        .collect()
+}
+
+fn is_under_mise_installs(exe: &Path, data_dir: &Path, is_windows: bool) -> bool {
+    let installs_dir = data_dir.join("installs");
+    let exe_segs = normalize_path_segments(exe, is_windows);
+    let installs_segs = normalize_path_segments(&installs_dir, is_windows);
+    !installs_segs.is_empty()
+        && exe_segs.len() > installs_segs.len()
+        && exe_segs[..installs_segs.len()] == installs_segs[..]
+}
+
+fn probe_mise_shim(shims_dir: &Path, bin_stem: &str, is_windows: bool) -> Option<PathBuf> {
+    let candidates: Vec<String> = if is_windows {
+        vec![
+            format!("{bin_stem}.exe"),
+            format!("{bin_stem}.cmd"),
+            bin_stem.to_string(),
+        ]
+    } else {
+        vec![bin_stem.to_string()]
+    };
+
+    candidates
+        .into_iter()
+        .map(|name| shims_dir.join(name))
+        .find(|candidate| candidate.is_file())
+}
+
+fn resolve_binary_with_env(
+    explicit: Option<&Path>,
+    mode: BinaryMode,
+    current_exe: &Path,
+    bin_stem: &str,
+    env: &MiseEnv,
+    is_windows: bool,
+) -> HashlineResult<ResolvedBinary> {
+    if let Some(p) = explicit {
+        return Ok(ResolvedBinary {
+            path: p.to_path_buf(),
+            mode_label: "explicit (--binary)",
+            warning: None,
+        });
+    }
+
+    match mode {
+        BinaryMode::Command => Ok(ResolvedBinary {
+            path: PathBuf::from(bin_stem),
+            mode_label: "command",
+            warning: None,
+        }),
+        BinaryMode::Exact => Ok(ResolvedBinary {
+            path: current_exe.to_path_buf(),
+            mode_label: "exact",
+            warning: None,
+        }),
+        BinaryMode::Shim => {
+            let data_dir = mise_data_dir(env, is_windows).ok_or_else(|| {
+                HashlineError::new(
+                    ErrorCode::Config,
+                    "Could not determine mise data directory; set `MISE_DATA_DIR` and run `mise reshim`.",
+                )
+            })?;
+            let shims_dir = data_dir.join("shims");
+            if let Some(shim) = probe_mise_shim(&shims_dir, bin_stem, is_windows) {
+                Ok(ResolvedBinary {
+                    path: shim,
+                    mode_label: "shim",
+                    warning: None,
+                })
+            } else {
+                Err(HashlineError::new(
+                    ErrorCode::Config,
+                    format!(
+                        "mise shim for `{bin_stem}` was not found under `{}`; run `mise reshim` and retry (or pass `--binary-mode exact` / `--binary-mode command`).",
+                        shims_dir.display()
+                    ),
+                ))
+            }
+        }
+        BinaryMode::Auto => {
+            if let Some(data_dir) = mise_data_dir(env, is_windows)
+                && is_under_mise_installs(current_exe, &data_dir, is_windows)
+            {
+                let shims_dir = data_dir.join("shims");
+                if let Some(shim) = probe_mise_shim(&shims_dir, bin_stem, is_windows) {
+                    return Ok(ResolvedBinary {
+                        path: shim,
+                        mode_label: "auto (mise shim)",
+                        warning: None,
+                    });
+                }
+                return Ok(ResolvedBinary {
+                    path: current_exe.to_path_buf(),
+                    mode_label: "auto (exact fallback)",
+                    warning: Some(format!(
+                        "Detected mise install at `{}`, but no shim was found under `{}`. Run `mise reshim` and re-run `{bin_stem} install` so future `mise upgrade` runs stay linked.",
+                        current_exe.display(),
+                        shims_dir.display()
+                    )),
+                });
+            }
+
+            Ok(ResolvedBinary {
+                path: current_exe.to_path_buf(),
+                mode_label: "auto (exact)",
+                warning: None,
+            })
+        }
+    }
+}
+
+fn resolve_binary(explicit: Option<&Path>, mode: BinaryMode) -> HashlineResult<ResolvedBinary> {
+    if let Some(p) = explicit {
+        return Ok(ResolvedBinary {
+            path: p.to_path_buf(),
+            mode_label: "explicit (--binary)",
+            warning: None,
+        });
+    }
+    if mode == BinaryMode::Command {
+        return Ok(ResolvedBinary {
+            path: PathBuf::from(BIN_STEM),
+            mode_label: "command",
+            warning: None,
+        });
+    }
+    let current_exe = std::env::current_exe().map_err(|err| {
+        HashlineError::new(
+            ErrorCode::Access,
+            format!("Failed to resolve current hashline executable: {err}"),
+        )
+    })?;
+    let env = MiseEnv::from_process();
+    resolve_binary_with_env(None, mode, &current_exe, BIN_STEM, &env, cfg!(windows))
+}
+
+fn render_plugin_json() -> HashlineResult<String> {
+    let mut manifest: Value = serde_json::from_str(PLUGIN_JSON_TEMPLATE).map_err(|err| {
+        HashlineError::new(
+            ErrorCode::Config,
+            format!("Invalid embedded plugin.json template: {err}"),
+        )
+    })?;
+    manifest["version"] = json!(env!("CARGO_PKG_VERSION"));
+    Ok(format!(
+        "{}\n",
+        serde_json::to_string_pretty(&manifest).unwrap()
+    ))
 }
 
 fn quote_shell_arg(path: &Path) -> String {
@@ -58,7 +277,8 @@ fn current_cwd() -> HashlineResult<PathBuf> {
 }
 
 pub fn run_install(args: &InstallArgs) -> HashlineResult<Vec<InstallReport>> {
-    let binary = resolve_binary(args.binary.as_deref())?;
+    let resolved = resolve_binary(args.binary.as_deref(), args.binary_mode)?;
+    let binary = &resolved.path;
     let targets: Vec<HostTarget> = match args.host {
         HostTarget::All => vec![
             HostTarget::Antigravity,
@@ -73,40 +293,55 @@ pub fn run_install(args: &InstallArgs) -> HashlineResult<Vec<InstallReport>> {
 
     let mut reports = Vec::new();
     for target in targets {
-        let rep = match target {
+        let mut rep = match target {
             HostTarget::Antigravity => install_antigravity(
                 args.scope,
                 args.target_dir.as_deref(),
-                &binary,
+                binary,
                 args.strict_hook,
             )?,
             HostTarget::ClaudeCode => {
                 let path =
                     resolve_host_config_path(target, args.scope, args.config_path.as_deref())?;
-                install_json_mcp_servers(&path, "claude-code", &binary)?
+                install_json_mcp_servers(&path, "claude-code", binary)?
             }
             HostTarget::Cursor => {
                 let path =
                     resolve_host_config_path(target, args.scope, args.config_path.as_deref())?;
-                install_json_mcp_servers(&path, "cursor", &binary)?
+                install_json_mcp_servers(&path, "cursor", binary)?
             }
             HostTarget::GeminiCli => {
                 let path =
                     resolve_host_config_path(target, args.scope, args.config_path.as_deref())?;
-                install_json_mcp_servers(&path, "gemini-cli", &binary)?
+                install_json_mcp_servers(&path, "gemini-cli", binary)?
             }
             HostTarget::Codex => {
                 let path =
                     resolve_host_config_path(target, args.scope, args.config_path.as_deref())?;
-                install_codex_toml(&path, &binary)?
+                install_codex_toml(&path, binary)?
             }
             HostTarget::Opencode => {
                 let path =
                     resolve_host_config_path(target, args.scope, args.config_path.as_deref())?;
-                install_opencode_json(&path, &binary)?
+                install_opencode_json(&path, binary)?
             }
             HostTarget::All => unreachable!(),
         };
+
+        let mut header_notes = vec![
+            format!("Version: v{}", env!("CARGO_PKG_VERSION")),
+            format!("Binary mode: {}", resolved.mode_label),
+            format!("Binary: {}", binary.display()),
+        ];
+        if let Some(warning) = &resolved.warning {
+            header_notes.push(format!("Warning: {warning}"));
+        }
+        header_notes.extend(rep.notes);
+        header_notes.push(
+            "Upgrade note: Routine code upgrades apply automatically after `mise upgrade`. Re-run `hashline install` (or configure `mise` `postinstall`) whenever embedded plugin templates (`SKILL.md`, `AGENTS.md`, `agents/*.md`, `hooks.json`) change."
+                .to_string(),
+        );
+        rep.notes = header_notes;
         reports.push(rep);
     }
     Ok(reports)
@@ -164,8 +399,11 @@ pub fn run_uninstall(args: &UninstallArgs) -> HashlineResult<Vec<InstallReport>>
 }
 
 pub fn render_print_config(args: &PrintConfigArgs) -> HashlineResult<String> {
-    let binary = resolve_binary(args.binary.as_deref())?;
-    let bin_str = binary.to_string_lossy().into_owned();
+    let resolved = resolve_binary(args.binary.as_deref(), args.binary_mode)?;
+    if let Some(warning) = &resolved.warning {
+        eprintln!("warning: {warning}");
+    }
+    let bin_str = resolved.path.to_string_lossy().into_owned();
     let snippet = match args.host {
         PrintHostTarget::Antigravity => {
             serde_json::to_string_pretty(&antigravity_mcp_json(&bin_str)).unwrap()
@@ -332,11 +570,8 @@ fn install_antigravity(
         }
     });
 
-    atomic_write_file(
-        &dir.join("plugin.json"),
-        PLUGIN_JSON_TEMPLATE.as_bytes(),
-        None,
-    )?;
+    let plugin_json = render_plugin_json()?;
+    atomic_write_file(&dir.join("plugin.json"), plugin_json.as_bytes(), None)?;
     atomic_write_file(
         &dir.join("mcp_config.json"),
         format!("{}\n", serde_json::to_string_pretty(&mcp_cfg).unwrap()).as_bytes(),
@@ -677,11 +912,31 @@ mod tests {
             target_dir: Some(plugin_dir.clone()),
             config_path: None,
             binary: Some(PathBuf::from("/usr/local/bin/hashline")),
+            binary_mode: BinaryMode::Auto,
             strict_hook: false,
         })
         .unwrap();
         assert_eq!(reps[0].action, "installed");
+        assert!(
+            reps[0]
+                .notes
+                .iter()
+                .any(|n| n.contains(env!("CARGO_PKG_VERSION")))
+        );
+        assert!(
+            reps[0]
+                .notes
+                .iter()
+                .any(|n| n.contains("Binary mode: explicit (--binary)"))
+        );
         assert!(plugin_dir.join("plugin.json").exists());
+        let manifest: Value =
+            serde_json::from_str(&fs::read_to_string(plugin_dir.join("plugin.json")).unwrap())
+                .unwrap();
+        assert_eq!(
+            manifest["version"].as_str(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
         assert!(plugin_dir.join("hooks.json").exists());
         assert!(plugin_dir.join("mcp_config.json").exists());
         assert!(plugin_dir.join("agents").join("hashline.md").exists());
@@ -734,6 +989,7 @@ mod tests {
             target_dir: None,
             config_path: Some(codex_path.clone()),
             binary: Some(bin.clone()),
+            binary_mode: BinaryMode::Auto,
             strict_hook: false,
         })
         .unwrap();
@@ -767,6 +1023,7 @@ mod tests {
             target_dir: None,
             config_path: Some(oc_path.clone()),
             binary: Some(bin.clone()),
+            binary_mode: BinaryMode::Auto,
             strict_hook: false,
         })
         .unwrap();
@@ -800,6 +1057,7 @@ mod tests {
                 target_dir: None,
                 config_path: Some(p.clone()),
                 binary: Some(bin.clone()),
+                binary_mode: BinaryMode::Auto,
                 strict_hook: false,
             })
             .unwrap();
@@ -817,5 +1075,131 @@ mod tests {
             assert!(v2["mcpServers"]["existing"].is_object());
             assert!(v2["mcpServers"].get("hashline").is_none());
         }
+    }
+
+    #[test]
+    fn binary_mode_auto_detects_mise_windows_shim_priority() {
+        let tmp = TempDir::new().unwrap();
+        let mise_data = tmp.path().join("mise");
+        let shims = mise_data.join("shims");
+        let exe = mise_data
+            .join("installs")
+            .join("hashline")
+            .join("0.1.0")
+            .join("hashline.exe");
+        fs::create_dir_all(&shims).unwrap();
+        let env = MiseEnv {
+            mise_data_dir: Some(mise_data),
+            ..Default::default()
+        };
+
+        // 1. Bare shim only
+        let bare = shims.join("hashline");
+        fs::write(&bare, "").unwrap();
+        let res =
+            resolve_binary_with_env(None, BinaryMode::Auto, &exe, "hashline", &env, true).unwrap();
+        assert_eq!(res.path, bare);
+        assert_eq!(res.mode_label, "auto (mise shim)");
+        assert!(res.warning.is_none());
+
+        // 2. .cmd beats bare
+        let cmd = shims.join("hashline.cmd");
+        fs::write(&cmd, "").unwrap();
+        let res =
+            resolve_binary_with_env(None, BinaryMode::Auto, &exe, "hashline", &env, true).unwrap();
+        assert_eq!(res.path, cmd);
+
+        // 3. .exe beats .cmd and bare
+        let exe_shim = shims.join("hashline.exe");
+        fs::write(&exe_shim, "").unwrap();
+        let res =
+            resolve_binary_with_env(None, BinaryMode::Auto, &exe, "hashline", &env, true).unwrap();
+        assert_eq!(res.path, exe_shim);
+    }
+
+    #[test]
+    fn binary_mode_auto_unix_shim_missing_shim_and_print_config_command_mode() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let mise_data = home.join(".local").join("share").join("mise");
+        let shims = mise_data.join("shims");
+        let exe = mise_data
+            .join("installs")
+            .join("github-monkeyman520-toolbox")
+            .join("0.1.0")
+            .join("hashline");
+        let env = MiseEnv {
+            home: Some(home),
+            ..Default::default()
+        };
+
+        // Missing shim in auto falls back with warning; strict shim errors with `mise reshim`
+        let fallback =
+            resolve_binary_with_env(None, BinaryMode::Auto, &exe, "hashline", &env, false).unwrap();
+        assert_eq!(fallback.path, exe);
+        assert_eq!(fallback.mode_label, "auto (exact fallback)");
+        assert!(
+            fallback
+                .warning
+                .as_deref()
+                .unwrap_or_default()
+                .contains("mise reshim")
+        );
+
+        let err = resolve_binary_with_env(None, BinaryMode::Shim, &exe, "hashline", &env, false)
+            .unwrap_err();
+        assert!(err.message.contains("mise reshim"));
+
+        // Present Unix shim resolves cleanly in auto and shim
+        fs::create_dir_all(&shims).unwrap();
+        let unix_shim = shims.join("hashline");
+        fs::write(&unix_shim, "#!/bin/sh\n").unwrap();
+
+        let auto_res =
+            resolve_binary_with_env(None, BinaryMode::Auto, &exe, "hashline", &env, false).unwrap();
+        assert_eq!(auto_res.path, unix_shim);
+        assert_eq!(auto_res.mode_label, "auto (mise shim)");
+
+        let shim_res =
+            resolve_binary_with_env(None, BinaryMode::Shim, &exe, "hashline", &env, false).unwrap();
+        assert_eq!(shim_res.path, unix_shim);
+        assert_eq!(shim_res.mode_label, "shim");
+
+        // Non-mise path preserves exact path in auto mode
+        let local_exe = tmp.path().join("bin").join("hashline");
+        let non_mise =
+            resolve_binary_with_env(None, BinaryMode::Auto, &local_exe, "hashline", &env, false)
+                .unwrap();
+        assert_eq!(non_mise.path, local_exe);
+        assert_eq!(non_mise.mode_label, "auto (exact)");
+
+        // Exact & explicit override
+        let exact = resolve_binary_with_env(None, BinaryMode::Exact, &exe, "hashline", &env, false)
+            .unwrap();
+        assert_eq!(exact.path, exe);
+        assert_eq!(exact.mode_label, "exact");
+
+        let explicit = PathBuf::from("/custom/hashline");
+        let over = resolve_binary_with_env(
+            Some(&explicit),
+            BinaryMode::Shim,
+            &exe,
+            "hashline",
+            &env,
+            false,
+        )
+        .unwrap();
+        assert_eq!(over.path, explicit);
+        assert_eq!(over.mode_label, "explicit (--binary)");
+
+        // print-config respects --binary-mode command
+        let rendered = render_print_config(&PrintConfigArgs {
+            host: PrintHostTarget::Generic,
+            binary: None,
+            binary_mode: BinaryMode::Command,
+        })
+        .unwrap();
+        let parsed: Value = serde_json::from_str(&rendered).unwrap();
+        assert_eq!(parsed["mcpServers"]["hashline"]["command"], "hashline");
     }
 }

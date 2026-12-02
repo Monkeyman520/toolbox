@@ -309,6 +309,19 @@ pub enum InstallScope {
     Workspace,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum BinaryMode {
+    /// Auto-detect `mise` installs and bind to stable shims; otherwise use current executable.
+    #[default]
+    Auto,
+    /// Strictly resolve and bind the `mise` shim path (errors with `mise reshim` hint if missing).
+    Shim,
+    /// Write the bare `hashline` command name so the host resolves it from PATH.
+    Command,
+    /// Always write the absolute `current_exe()` path.
+    Exact,
+}
+
 #[derive(Debug, Args)]
 pub struct InstallArgs {
     #[arg(long, value_enum, default_value_t = HostTarget::Antigravity)]
@@ -321,9 +334,12 @@ pub struct InstallArgs {
     /// Override config file path (non-Antigravity hosts).
     #[arg(long)]
     pub config_path: Option<PathBuf>,
-    /// Explicit binary path to write into host configs (defaults to current executable).
+    /// Explicit binary path to write into host configs (overrides --binary-mode).
     #[arg(long)]
     pub binary: Option<PathBuf>,
+    /// Strategy used to resolve the `hashline` executable path written into host configs.
+    #[arg(long, value_enum, default_value_t = BinaryMode::Auto)]
+    pub binary_mode: BinaryMode,
     /// Enable Antigravity strict PreToolUse redirect hook in `hooks.json`.
     #[arg(long)]
     pub strict_hook: bool,
@@ -345,8 +361,12 @@ pub struct UninstallArgs {
 pub struct PrintConfigArgs {
     #[arg(long, value_enum, default_value_t = PrintHostTarget::Generic)]
     pub host: PrintHostTarget,
+    /// Explicit binary path to render (overrides --binary-mode).
     #[arg(long)]
     pub binary: Option<PathBuf>,
+    /// Strategy used to resolve the `hashline` executable path in printed config snippets.
+    #[arg(long, value_enum, default_value_t = BinaryMode::Auto)]
+    pub binary_mode: BinaryMode,
 }
 
 #[cfg(test)]
