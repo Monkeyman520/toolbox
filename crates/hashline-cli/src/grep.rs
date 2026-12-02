@@ -133,10 +133,7 @@ impl Sink for HitCollector<'_> {
         _searcher: &grep_searcher::Searcher,
         _ctx: &SinkContext<'_>,
     ) -> Result<bool, Self::Error> {
-        if self.should_abort() {
-            return Ok(false);
-        }
-        Ok(true)
+        Ok(!self.should_abort())
     }
 }
 

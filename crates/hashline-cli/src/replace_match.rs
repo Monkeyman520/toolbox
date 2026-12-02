@@ -224,8 +224,9 @@ pub fn execute_replace_match_with_warnings(
     if !req.allow_embedded_match {
         let mut offending = Vec::new();
         let mut first_detail: Option<(usize, usize, String)> = None;
-        for idx in start_idx..=end_idx {
-            if let Some((col, ident)) = find_embedded_violation(&tf.lines[idx], &needle) {
+        for (offset, line) in tf.lines[start_idx..=end_idx].iter().enumerate() {
+            let idx = start_idx + offset;
+            if let Some((col, ident)) = find_embedded_violation(line, &needle) {
                 if first_detail.is_none() {
                     first_detail = Some((idx + 1, col, ident.clone()));
                 }
@@ -233,7 +234,7 @@ pub fn execute_replace_match_with_warnings(
                     let a = anchors.get(idx).map(String::as_str).unwrap_or("?????");
                     offending.push(format!(
                         "{} (embedded in `{ident}`)",
-                        format_anchor_row(a, &tf.lines[idx])
+                        format_anchor_row(a, line)
                     ));
                 }
             }
@@ -299,9 +300,11 @@ pub fn execute_replace_match_with_warnings(
 
     if total_matches == 0 {
         let mut current_rows = Vec::new();
-        for idx in start_idx..=end_idx.min(start_idx + 99) {
+        let limit_end = end_idx.min(start_idx + 99);
+        for (offset, line) in tf.lines[start_idx..=limit_end].iter().enumerate() {
+            let idx = start_idx + offset;
             let a = anchors.get(idx).map(String::as_str).unwrap_or("?????");
-            current_rows.push(format_anchor_row(a, &tf.lines[idx]));
+            current_rows.push(format_anchor_row(a, line));
         }
         let mut mismatch_hint = String::new();
         if start_idx == end_idx {

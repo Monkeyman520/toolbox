@@ -366,10 +366,9 @@ pub fn execute_batch_with_warnings(
                 verify_served_range(engine, &tf, start, end, true)?;
 
                 if !allow_embedded_match {
-                    for idx in start..=end {
-                        if let Some((col, ident)) =
-                            find_embedded_violation(&tf.lines[idx], &norm_needle)
-                        {
+                    for (offset, line) in tf.lines[start..=end].iter().enumerate() {
+                        let idx = start + offset;
+                        if let Some((col, ident)) = find_embedded_violation(line, &norm_needle) {
                             return Err(HashlineError::new(
                                 ErrorCode::MatchNotIsolated,
                                 format!(
