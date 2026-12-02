@@ -397,3 +397,130 @@ fn cli_config_grep_timeout_ms_and_grep_timeout_flag() {
     assert_eq!(gv["ok"], true);
     assert_eq!(gv["matches"], 1);
 }
+
+#[test]
+fn cli_unanchored_read_outline_config_precedence_and_structured_jump() {
+    let bin = env!("CARGO_BIN_EXE_hashline");
+    let ws = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    fs::write(
+        ws.path().join("Cargo.toml"),
+        "[package]\nname = \"pipe-demo\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"1\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("config.yaml"),
+        "service:\n  port: 8080\n  workers: 4\n",
+    )
+    .unwrap();
+
+    // 1. CLI `outline --no-anchors` & `read --no-anchors` emit clean stdout suitable for codemode bash pipes.
+    let outline_plain = Command::new(bin)
+        .args([
+            "--cwd",
+            ws.path().to_str().unwrap(),
+            "--state-dir",
+            state.path().to_str().unwrap(),
+            "outline",
+            "--no-anchors",
+            "Cargo.toml",
+        ])
+        .output()
+        .unwrap();
+    assert!(outline_plain.status.success());
+    let out_str = String::from_utf8_lossy(&outline_plain.stdout);
+    assert!(
+        !out_str.contains('│'),
+        "unexpected anchor prefix:\n{out_str}"
+    );
+    assert!(out_str.contains("Cargo.toml (TOML)"));
+    assert!(out_str.contains("5: [dependencies]"));
+
+    let read_plain = Command::new(bin)
+        .args([
+            "--cwd",
+            ws.path().to_str().unwrap(),
+            "--state-dir",
+            state.path().to_str().unwrap(),
+            "read",
+            "--no-anchors",
+            "--offset",
+            "5",
+            "--limit",
+            "2",
+            "Cargo.toml",
+        ])
+        .output()
+        .unwrap();
+    assert!(read_plain.status.success());
+    let read_str = String::from_utf8_lossy(&read_plain.stdout);
+    assert!(
+        !read_str.contains('│'),
+        "unexpected anchor prefix:\n{read_str}"
+    );
+    assert!(read_str.starts_with("[dependencies]\nserde = \"1\""));
+
+    // JSON mode exposes anchors=false and language label.
+    let outline_json = Command::new(bin)
+        .args([
+            "--cwd",
+            ws.path().to_str().unwrap(),
+            "--state-dir",
+            state.path().to_str().unwrap(),
+            "--json",
+            "outline",
+            "--anchors=false",
+            "config.yaml",
+        ])
+        .output()
+        .unwrap();
+    assert!(outline_json.status.success());
+    let ov: Value = serde_json::from_slice(&outline_json.stdout).unwrap();
+    assert_eq!(ov["ok"], true);
+    assert_eq!(ov["anchors"], false);
+    assert_eq!(ov["language"], "YAML");
+
+    // 2. Persistent `defaultAnchors=false` governs omitted CLI flags, while `--anchors` overrides it.
+    let set_off = Command::new(bin)
+        .args([
+            "--state-dir",
+            state.path().to_str().unwrap(),
+            "config",
+            "--set",
+            "defaultAnchors=false",
+        ])
+        .output()
+        .unwrap();
+    assert!(set_off.status.success());
+    let cfg_v: Value = serde_json::from_slice(&set_off.stdout).unwrap();
+    assert_eq!(cfg_v["defaultAnchors"], false);
+
+    let default_read = Command::new(bin)
+        .args([
+            "--cwd",
+            ws.path().to_str().unwrap(),
+            "--state-dir",
+            state.path().to_str().unwrap(),
+            "read",
+            "Cargo.toml",
+        ])
+        .output()
+        .unwrap();
+    assert!(default_read.status.success());
+    assert!(!String::from_utf8_lossy(&default_read.stdout).contains('│'));
+
+    let forced_on = Command::new(bin)
+        .args([
+            "--cwd",
+            ws.path().to_str().unwrap(),
+            "--state-dir",
+            state.path().to_str().unwrap(),
+            "read",
+            "--anchors",
+            "Cargo.toml",
+        ])
+        .output()
+        .unwrap();
+    assert!(forced_on.status.success());
+    assert!(String::from_utf8_lossy(&forced_on.stdout).contains('│'));
+}

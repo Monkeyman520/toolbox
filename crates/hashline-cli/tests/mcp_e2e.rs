@@ -681,3 +681,153 @@ fn scenario_5_p1_grep_timeout_mcp_cancellation_and_ping_responsiveness() {
         "expected response suppression log entry, got:\n{log_text}"
     );
 }
+
+#[test]
+fn scenario_6_unanchored_structured_outline_jump_and_config_precedence() {
+    let ws = TempDir::new().unwrap();
+    let state = TempDir::new().unwrap();
+    fs::create_dir_all(ws.path().join(".github/workflows")).unwrap();
+    fs::write(
+        ws.path().join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"1\"\ntokio = \"1\"\n\n[[bin]]\nname = \"demo\"\npath = \"src/main.rs\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("package.json"),
+        "{\n  \"name\": \"demo\",\n  \"scripts\": {\n    \"build\": \"tsc\",\n    \"test\": \"vitest\"\n  }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join(".github/workflows/ci.yml"),
+        "name: CI\njobs:\n  test:\n    runs-on: ubuntu-latest\n    steps:\n      - name: Run\n        run: cargo test\n",
+    )
+    .unwrap();
+    fs::write(ws.path().join("Cargo.lock"), "version = 3\n").unwrap();
+    fs::write(ws.path().join("package-lock.json"), "{}\n").unwrap();
+
+    // 1. Default config (defaultAnchors=true) overridden by per-call anchors=false.
+    {
+        let mut client = McpClient::spawn(ws.path(), state.path());
+        let dir_outline = client.call_tool(
+            "outline",
+            json!({ "path": ".", "depth": 2, "anchors": false }),
+        );
+        assert_eq!(dir_outline["result"]["isError"], false);
+        assert_eq!(dir_outline["result"]["structuredContent"]["anchors"], false);
+        let text = dir_outline["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            !text.contains('│'),
+            "expected unanchored outline, got:\n{text}"
+        );
+
+        let files = dir_outline["result"]["structuredContent"]["files"]
+            .as_array()
+            .unwrap();
+        let paths: Vec<&str> = files.iter().map(|f| f["path"].as_str().unwrap()).collect();
+        assert!(paths.contains(&"Cargo.toml"));
+        assert!(paths.contains(&"package.json"));
+        assert!(paths.contains(&".github/workflows/ci.yml"));
+        assert!(!paths.contains(&"Cargo.lock"));
+        assert!(!paths.contains(&"package-lock.json"));
+
+        // Extract line number of `[dependencies]` from Cargo.toml outline and jump straight to `read`.
+        let cargo_entry = files
+            .iter()
+            .find(|f| f["path"] == "Cargo.toml")
+            .expect("Cargo.toml outline entry");
+        assert_eq!(cargo_entry["language"], "TOML");
+        let deps_row = cargo_entry["lines"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["text"] == "[dependencies]")
+            .expect("[dependencies] outline row");
+        assert_eq!(deps_row["anchor"], "");
+        let deps_line = deps_row["line"].as_u64().unwrap();
+        assert_eq!(deps_line, 5);
+        assert_eq!(deps_row["rendered"], "5: [dependencies]");
+
+        let jumped = client.call_tool(
+            "read",
+            json!({
+                "path": "Cargo.toml",
+                "offset": deps_line,
+                "limit": 3,
+                "anchors": false
+            }),
+        );
+        assert_eq!(jumped["result"]["isError"], false);
+        assert_eq!(jumped["result"]["structuredContent"]["anchors"], false);
+        assert_eq!(jumped["result"]["structuredContent"]["nextOffset"], "8");
+        let read_text = jumped["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!read_text.contains('│'));
+        assert!(read_text.starts_with("[dependencies]\nserde = \"1\"\ntokio = \"1\""));
+        assert!(read_text.contains("Use offset=8 to continue."));
+    }
+
+    // 2. Persist defaultAnchors=false via CLI config, then verify fresh MCP server defaults to unanchored
+    //    and allows per-call anchors=true to produce live editable anchors for `replace`.
+    let bin = env!("CARGO_BIN_EXE_hashline");
+    let cfg_status = Command::new(bin)
+        .args([
+            "--state-dir",
+            state.path().to_str().unwrap(),
+            "config",
+            "--set",
+            "defaultAnchors=false",
+        ])
+        .status()
+        .unwrap();
+    assert!(cfg_status.success());
+
+    let mut client2 = McpClient::spawn(ws.path(), state.path());
+    let default_read = client2.call_tool("read", json!({ "path": "Cargo.toml", "limit": 2 }));
+    assert_eq!(default_read["result"]["isError"], false);
+    assert_eq!(
+        default_read["result"]["structuredContent"]["anchors"],
+        false
+    );
+    assert!(
+        !default_read["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains('│')
+    );
+
+    let anchored_outline = client2.call_tool(
+        "outline",
+        json!({ "path": "Cargo.toml", "depth": 2, "anchors": true }),
+    );
+    assert_eq!(anchored_outline["result"]["isError"], false);
+    assert_eq!(
+        anchored_outline["result"]["structuredContent"]["anchors"],
+        true
+    );
+    let version_anchor = anchored_outline["result"]["structuredContent"]["lines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["text"].as_str().unwrap().starts_with("version ="))
+        .expect("version row")["anchor"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(version_anchor.len(), 5);
+
+    let edit = client2.call_tool(
+        "replace",
+        json!({
+            "remove_from": version_anchor,
+            "remove_to": version_anchor,
+            "text": "version = \"0.2.0\""
+        }),
+    );
+    assert_eq!(edit["result"]["isError"], false);
+    assert!(
+        fs::read_to_string(ws.path().join("Cargo.toml"))
+            .unwrap()
+            .contains("version = \"0.2.0\"")
+    );
+}
