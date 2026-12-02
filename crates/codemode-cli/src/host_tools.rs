@@ -9,7 +9,7 @@ use tempfile::NamedTempFile;
 use thiserror::Error;
 
 pub const DEFAULT_BASH_TIMEOUT_MS: u64 = 30_000;
-pub const DEFAULT_MAX_BASH_OUTPUT_BYTES: usize = 256 * 1024;
+pub const DEFAULT_MAX_BASH_OUTPUT_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Error)]
 pub enum HostToolError {
@@ -36,6 +36,9 @@ pub enum HostToolError {
 
     #[error("command timed out after {timeout_ms}ms")]
     CommandTimeout { timeout_ms: u64 },
+
+    #[error("command aborted")]
+    CommandAborted,
 
     #[error("I/O error on `{path}`: {source}")]
     Io {
@@ -590,5 +593,14 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, HostToolError::PathOutsideRoot { .. }));
+    }
+
+    #[test]
+    fn bash_defaults_use_1_mib_and_aborted_error_formats_cleanly() {
+        assert_eq!(DEFAULT_MAX_BASH_OUTPUT_BYTES, 1_048_576);
+        let dir = TempDir::new().unwrap();
+        let ctx = HostContext::new(dir.path().to_path_buf(), None).unwrap();
+        assert_eq!(ctx.max_bash_output_bytes, 1_048_576);
+        assert_eq!(HostToolError::CommandAborted.to_string(), "command aborted");
     }
 }
