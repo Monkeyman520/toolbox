@@ -1,5 +1,5 @@
 pub const CODEMODE_DTS: &str = r#"// Optional first-line pragma:
-// @options: {"timeout_ms": 30000, "max_output_tokens": 4000}
+// @options: {"timeout_ms": 30000, "max_output_tokens": 10000}
 
 type ReadResult =
   | {
@@ -35,6 +35,8 @@ interface BashResult {
   exit_code: number;
   truncated: boolean;
   wall_time_seconds: number;
+  full_output_path?: string;
+  full_output_error?: string;
 }
 
 declare const tools: {
@@ -49,4 +51,13 @@ declare function image(
   dataOrPath: string | { data_base64: string; mime_type: string },
   mimeType?: string,
 ): void;
+declare function exit(): never;
+
+declare const console: {
+  debug(...args: unknown[]): void;
+  log(...args: unknown[]): void;
+  info(...args: unknown[]): void;
+  warn(...args: unknown[]): void;
+  error(...args: unknown[]): void;
+};
 "#;

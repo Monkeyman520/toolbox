@@ -7,7 +7,7 @@ use codemode_cli::cli::Cli;
 async fn main() -> ExitCode {
     let cli = Cli::parse();
     match codemode_cli::run(cli).await {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => code,
         Err(err) => {
             eprintln!("error: {err:#}");
             ExitCode::FAILURE

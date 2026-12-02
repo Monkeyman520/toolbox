@@ -11,28 +11,35 @@ pub mod transpile;
 
 use std::fs;
 use std::io::{self, Read};
+use std::process::ExitCode;
 
 use anyhow::{Context, Result};
 
 use crate::cli::{Cli, Command, ExecArgs, HookCommand};
 use crate::host_tools::HostContext;
 use crate::options::BudgetCeilings;
-use crate::sandbox::{ExecuteRequest, OutputBlock};
+use crate::sandbox::{ExecuteRequest, OutputBlock, format_execution_result};
 
-pub async fn run(cli: Cli) -> Result<()> {
+pub async fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Command::Exec(args) => run_exec(args).await,
-        Command::Mcp(args) => mcp::run_stdio(args).await,
+        Command::Mcp(args) => {
+            mcp::run_stdio(args).await?;
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Hook(hook_args) => match hook_args.command {
-            HookCommand::PreToolUse(args) => hook::run_pre_tool_use(&args),
+            HookCommand::PreToolUse(args) => {
+                hook::run_pre_tool_use(&args)?;
+                Ok(ExitCode::SUCCESS)
+            }
         },
         Command::Install(args) => {
             install::run_install(&args)?;
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
         Command::Uninstall(args) => {
             install::run_uninstall(&args)?;
-            Ok(())
+            Ok(ExitCode::SUCCESS)
         }
     }
 }
@@ -54,7 +61,7 @@ pub fn build_host_context(
     Ok(HostContext::new(effective_cwd, effective_root)?)
 }
 
-async fn run_exec(args: ExecArgs) -> Result<()> {
+async fn run_exec(args: ExecArgs) -> Result<ExitCode> {
     let code = if let Some(inline) = args.code {
         inline
     } else if let Some(script_path) = args.script {
@@ -77,22 +84,25 @@ async fn run_exec(args: ExecArgs) -> Result<()> {
             explicit_timeout_ms: args.timeout_ms,
             explicit_max_output_tokens: args.max_output_tokens,
             ceilings,
+            cancel: None,
         },
     )
-    .await?;
+    .await;
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&result)?);
     } else {
+        println!("{}", format_execution_result(&result));
         for block in &result.blocks {
-            match block {
-                OutputBlock::Text { text } => println!("{text}"),
-                OutputBlock::Image { mime_type, data } => {
-                    println!("[image {mime_type}, {} base64 chars]", data.len());
-                }
+            if let OutputBlock::Image { mime_type, data } = block {
+                println!("[image {mime_type}, {} base64 chars]", data.len());
             }
         }
     }
 
-    Ok(())
+    if result.ok {
+        Ok(ExitCode::SUCCESS)
+    } else {
+        Ok(ExitCode::FAILURE)
+    }
 }
