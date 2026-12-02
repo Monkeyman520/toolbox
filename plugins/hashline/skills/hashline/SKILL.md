@@ -10,9 +10,9 @@ Use the `hashline` MCP tools (`read`, `outline`, `grep`, `replace`, `replace_mat
 ## Workflow
 
 1. **Discover & Read**
-   - Use `outline` on a file, directory, or glob to get declaration anchors and `[limit N]` spans.
+   - Use `outline` on a file, directory, or glob (code languages + Markdown, JSON, YAML, TOML) to get declaration anchors and `[limit N]` spans. Pass `anchors: false` for `<line>: <content>` read-only navigation without allocating anchors.
    - Use `grep` to find matching lines (`lineNumber:│ anchor│content`) with optional `context` — hits and context rows are immediately editable.
-   - Use `read` (`offset` accepts a 1-based line number or a served anchor) to view lines as `anchor│content`.
+   - Use `read` (`offset` accepts a 1-based line number or a served anchor) to view lines as `anchor│content`. Pass `anchors: false` (or configure `defaultAnchors=false`; per-call `anchors` always wins) for clean unanchored text without consuming anchor quota.
 2. **Edit by Anchor**
    - `replace({ remove_from, remove_to, text })`: replace an inclusive anchor range (`text: ""` deletes the range while keeping edge blank lines).
    - `replace_match({ replace_from, replace_to, match, replacement, allowEmbeddedMatch? })`: replace every occurrence of a single-line substring within the anchor range with identifier-isolation protection.
