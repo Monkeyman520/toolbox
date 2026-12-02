@@ -587,4 +587,40 @@ mod tests {
         assert!(eng.registry.lock().unwrap().allocated_count() > 0);
     }
 
+    #[test]
+    fn auto_read_all_outline_structurally_outlines_manifests_and_skips_lockfiles() {
+        let ws = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        fs::create_dir(ws.path().join(".git")).unwrap();
+        fs::write(
+            ws.path().join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[dependencies]\nserde = \"1\"\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.path().join("package.json"),
+            "{\n  \"name\": \"demo\",\n  \"scripts\": {\n    \"test\": \"vitest\"\n  }\n}\n",
+        )
+        .unwrap();
+        fs::write(ws.path().join("Cargo.lock"), "version = 3\n").unwrap();
+        fs::write(ws.path().join("package-lock.json"), "{}\n").unwrap();
+
+        let eng = HashlineEngine::open(
+            Some(ws.path().to_path_buf()),
+            Some(ws.path().to_path_buf()),
+            true,
+            Some(state.path()),
+            "auto-read-manifests",
+        )
+        .unwrap();
+        eng.update_config_kv(&["autoReadAll=outline".into()], false)
+            .unwrap();
+
+        let out = build_auto_read_all_injection(&eng).unwrap().unwrap();
+        assert!(out.contains("Cargo.toml (TOML)"));
+        assert!(out.contains("package.json (JSON)"));
+        assert!(!out.contains("unsupported language"));
+        assert!(!out.contains("Cargo.lock"));
+        assert!(!out.contains("package-lock.json"));
+    }
 }

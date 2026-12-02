@@ -48,6 +48,9 @@ pub enum OutlineLang {
     C,
     Cpp,
     Markdown,
+    Json,
+    Yaml,
+    Toml,
 }
 
 impl OutlineLang {
@@ -64,6 +67,9 @@ impl OutlineLang {
             Self::C => "C",
             Self::Cpp => "C++",
             Self::Markdown => "Markdown",
+            Self::Json => "JSON",
+            Self::Yaml => "YAML",
+            Self::Toml => "TOML",
         }
     }
 
@@ -79,7 +85,7 @@ impl OutlineLang {
             Self::Php => Some(tree_sitter_php::LANGUAGE_PHP.into()),
             Self::C => Some(tree_sitter_c::LANGUAGE.into()),
             Self::Cpp => Some(tree_sitter_cpp::LANGUAGE.into()),
-            Self::Markdown => None,
+            Self::Markdown | Self::Json | Self::Yaml | Self::Toml => None,
         }
     }
 }
@@ -106,6 +112,9 @@ pub fn detect_language(path: &Path) -> Option<OutlineLang> {
         "c" | "h" => Some(OutlineLang::C),
         "cc" | "cpp" | "cxx" | "hpp" | "hh" | "hxx" => Some(OutlineLang::Cpp),
         "md" | "markdown" => Some(OutlineLang::Markdown),
+        "json" => Some(OutlineLang::Json),
+        "yaml" | "yml" => Some(OutlineLang::Yaml),
+        "toml" => Some(OutlineLang::Toml),
         _ => None,
     }
 }
@@ -450,6 +459,33 @@ pub fn outline_single_file(
                 None
             };
             (syms, false, reason)
+        }
+        Some(OutlineLang::Json) => {
+            let (syms, has_err) = extract_json_symbols(&tf.lines);
+            let reason = if syms.is_empty() {
+                Some("no JSON keys found; showing head/tail preview")
+            } else {
+                None
+            };
+            (syms, has_err, reason)
+        }
+        Some(OutlineLang::Yaml) => {
+            let (syms, has_err) = extract_yaml_symbols(&tf.lines);
+            let reason = if syms.is_empty() {
+                Some("no YAML keys found; showing head/tail preview")
+            } else {
+                None
+            };
+            (syms, has_err, reason)
+        }
+        Some(OutlineLang::Toml) => {
+            let (syms, has_err) = extract_toml_symbols(&tf.lines);
+            let reason = if syms.is_empty() {
+                Some("no TOML keys or tables found; showing head/tail preview")
+            } else {
+                None
+            };
+            (syms, has_err, reason)
         }
         Some(ts_lang) => {
             let (syms, has_err) = parse_tree_sitter_symbols(ts_lang, &tf);
@@ -886,6 +922,831 @@ fn extract_markdown_headings(lines: &[String]) -> Vec<OutlineSymbol> {
     result
 }
 
+const MAX_JSON_PARSE_DEPTH: usize = 128;
+
+struct JsonScanner<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    line: usize,
+    has_error: bool,
+}
+
+impl<'a> JsonScanner<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            bytes: src.as_bytes(),
+            pos: 0,
+            line: 0,
+            has_error: false,
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn advance(&mut self) -> Option<u8> {
+        let b = self.peek()?;
+        self.pos += 1;
+        if b == b'\n' {
+            self.line += 1;
+        }
+        Some(b)
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.peek() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_string(&mut self) -> bool {
+        if self.peek() != Some(b'"') {
+            self.has_error = true;
+            return false;
+        }
+        self.advance();
+        while let Some(b) = self.advance() {
+            match b {
+                b'\\' => {
+                    if self.advance().is_none() {
+                        self.has_error = true;
+                        return false;
+                    }
+                }
+                b'"' => return true,
+                b'\n' | b'\r' => {
+                    self.has_error = true;
+                }
+                _ => {}
+            }
+        }
+        self.has_error = true;
+        false
+    }
+
+    fn parse_primitive(&mut self) -> usize {
+        let start = self.pos;
+        while let Some(b) = self.peek() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b',' | b'}' | b']' | b':') {
+                break;
+            }
+            self.advance();
+        }
+        let token = &self.bytes[start..self.pos];
+        if token.is_empty() {
+            self.has_error = true;
+            return self.line;
+        }
+        if !matches!(token, b"true" | b"false" | b"null")
+            && std::str::from_utf8(token)
+                .ok()
+                .and_then(|s| s.parse::<f64>().ok())
+                .is_none()
+        {
+            self.has_error = true;
+        }
+        self.line
+    }
+
+    fn parse_value(&mut self, depth: usize) -> (usize, Vec<OutlineSymbol>) {
+        self.skip_ws();
+        if depth > MAX_JSON_PARSE_DEPTH {
+            self.has_error = true;
+            return (self.line, Vec::new());
+        }
+        match self.peek() {
+            Some(b'{') => self.parse_object(depth),
+            Some(b'[') => self.parse_array(depth),
+            Some(b'"') => {
+                self.parse_string();
+                (self.line, Vec::new())
+            }
+            Some(_) => (self.parse_primitive(), Vec::new()),
+            None => {
+                self.has_error = true;
+                (self.line, Vec::new())
+            }
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> (usize, Vec<OutlineSymbol>) {
+        self.advance(); // '{'
+        let mut syms: Vec<OutlineSymbol> = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.advance();
+            return (self.line, syms);
+        }
+        loop {
+            self.skip_ws();
+            if self.peek() != Some(b'"') {
+                self.has_error = true;
+                if self.peek() == Some(b'}') {
+                    self.advance();
+                }
+                break;
+            }
+            let key_line = self.line;
+            if !self.parse_string() {
+                break;
+            }
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                self.has_error = true;
+                break;
+            }
+            self.advance();
+            let (val_end, children) = self.parse_value(depth + 1);
+            push_dedup_line_symbol(
+                &mut syms,
+                OutlineSymbol {
+                    start_line: key_line,
+                    end_line: val_end.max(key_line),
+                    children,
+                },
+            );
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.advance();
+                    self.skip_ws();
+                    if self.peek() == Some(b'}') {
+                        // Trailing comma is invalid JSON; flag syntax error and close cleanly.
+                        self.has_error = true;
+                        self.advance();
+                        break;
+                    }
+                }
+                Some(b'}') => {
+                    self.advance();
+                    break;
+                }
+                _ => {
+                    self.has_error = true;
+                    break;
+                }
+            }
+        }
+        (self.line, syms)
+    }
+
+    fn parse_array(&mut self, depth: usize) -> (usize, Vec<OutlineSymbol>) {
+        self.advance(); // '['
+        let mut collected: Vec<OutlineSymbol> = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.advance();
+            return (self.line, collected);
+        }
+        loop {
+            let (_, elem_children) = self.parse_value(depth + 1);
+            for sym in elem_children {
+                push_dedup_line_symbol(&mut collected, sym);
+            }
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => {
+                    self.advance();
+                    self.skip_ws();
+                    if self.peek() == Some(b']') {
+                        self.has_error = true;
+                        self.advance();
+                        break;
+                    }
+                }
+                Some(b']') => {
+                    self.advance();
+                    break;
+                }
+                _ => {
+                    self.has_error = true;
+                    break;
+                }
+            }
+        }
+        (self.line, collected)
+    }
+}
+
+fn push_dedup_line_symbol(list: &mut Vec<OutlineSymbol>, sym: OutlineSymbol) {
+    if let Some(last) = list.last_mut()
+        && last.start_line == sym.start_line
+    {
+        last.end_line = last.end_line.max(sym.end_line);
+        for child in sym.children {
+            push_dedup_line_symbol(&mut last.children, child);
+        }
+        return;
+    }
+    list.push(sym);
+}
+
+fn extract_json_symbols(lines: &[String]) -> (Vec<OutlineSymbol>, bool) {
+    let source = lines.join("\n");
+    if source.trim().is_empty() {
+        return (Vec::new(), false);
+    }
+    let mut scanner = JsonScanner::new(&source);
+    let (_, syms) = scanner.parse_value(0);
+    scanner.skip_ws();
+    if scanner.peek().is_some() {
+        scanner.has_error = true;
+    }
+    (syms, scanner.has_error)
+}
+
+#[derive(Debug)]
+struct YamlFrame {
+    eff_indent: usize,
+    empty_value: bool,
+    is_seq_item: bool,
+    sym: OutlineSymbol,
+}
+
+fn extract_yaml_symbols(lines: &[String]) -> (Vec<OutlineSymbol>, bool) {
+    let mut roots: Vec<OutlineSymbol> = Vec::new();
+    let mut stack: Vec<YamlFrame> = Vec::new();
+    let mut block_scalar_indent: Option<usize> = None;
+    let mut flow_depth: usize = 0;
+    let mut has_error = false;
+
+    let flush_stack = |stack: &mut Vec<YamlFrame>, roots: &mut Vec<OutlineSymbol>| {
+        while let Some(frame) = stack.pop() {
+            if let Some(parent) = stack.last_mut() {
+                parent.sym.end_line = parent.sym.end_line.max(frame.sym.end_line);
+                parent.sym.children.push(frame.sym);
+            } else {
+                roots.push(frame.sym);
+            }
+        }
+    };
+
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        // Count leading spaces; flag leading tabs as YAML syntax error.
+        let mut indent = 0usize;
+        for b in line.bytes() {
+            match b {
+                b' ' => indent += 1,
+                b'\t' => {
+                    has_error = true;
+                    indent += 2;
+                }
+                _ => break,
+            }
+        }
+
+        if let Some(bs_indent) = block_scalar_indent {
+            if indent > bs_indent {
+                for frame in stack.iter_mut() {
+                    frame.sym.end_line = idx;
+                }
+                continue;
+            }
+            block_scalar_indent = None;
+        }
+
+        if trimmed.starts_with('#') {
+            continue;
+        }
+
+        // Multi-document markers reset top-level nesting.
+        if (trimmed == "---"
+            || trimmed.starts_with("--- ")
+            || trimmed == "..."
+            || trimmed.starts_with("... "))
+            && flow_depth == 0
+        {
+            flush_stack(&mut stack, &mut roots);
+            continue;
+        }
+
+        if flow_depth > 0 {
+            for frame in stack.iter_mut() {
+                frame.sym.end_line = idx;
+            }
+            let (delta_open, delta_close, unclosed_quote) = scan_yaml_flow_delimiters(trimmed);
+            if unclosed_quote {
+                has_error = true;
+            }
+            flow_depth = flow_depth
+                .saturating_add(delta_open)
+                .saturating_sub(delta_close);
+            continue;
+        }
+
+        // Pop any stack frames whose block ended before this line's indentation.
+        while let Some(top) = stack.last() {
+            let stays_inside = indent > top.eff_indent
+                || (indent == top.eff_indent
+                    && !top.is_seq_item
+                    && top.empty_value
+                    && is_yaml_seq_prefix(trimmed));
+            if stays_inside {
+                break;
+            }
+            let frame = stack.pop().unwrap();
+            if let Some(parent) = stack.last_mut() {
+                parent.sym.end_line = parent.sym.end_line.max(frame.sym.end_line);
+                parent.sym.children.push(frame.sym);
+            } else {
+                roots.push(frame.sym);
+            }
+        }
+
+        let (is_seq_item, rest) = if let Some(after_dash) = strip_yaml_seq_prefix(trimmed) {
+            (true, after_dash)
+        } else {
+            (false, trimmed)
+        };
+
+        if let Some(after_colon) = parse_yaml_mapping_key(rest) {
+            let eff_indent = if is_seq_item
+                && stack.last().is_some_and(|top| {
+                    indent == top.eff_indent && !top.is_seq_item && top.empty_value
+                }) {
+                indent + 1
+            } else {
+                indent
+            };
+
+            let val_clean = strip_yaml_inline_comment(after_colon).trim();
+            let starts_block_scalar = is_yaml_block_scalar_indicator(val_clean);
+            let empty_value = val_clean.is_empty();
+
+            let (delta_open, delta_close, flow_quote_err) = scan_yaml_flow_delimiters(val_clean);
+            if flow_quote_err {
+                has_error = true;
+            }
+            if delta_open > delta_close {
+                flow_depth = delta_open - delta_close;
+            } else if delta_close > delta_open {
+                has_error = true;
+            }
+
+            for frame in stack.iter_mut() {
+                frame.sym.end_line = idx;
+            }
+            stack.push(YamlFrame {
+                eff_indent,
+                empty_value,
+                is_seq_item,
+                sym: OutlineSymbol {
+                    start_line: idx,
+                    end_line: idx,
+                    children: Vec::new(),
+                },
+            });
+
+            if starts_block_scalar {
+                block_scalar_indent = Some(eff_indent);
+            }
+        } else {
+            // Non-key content line (e.g. plain sequence entry `- item` or continuation scalar).
+            let (delta_open, delta_close, quote_err) = scan_yaml_flow_delimiters(trimmed);
+            if quote_err {
+                has_error = true;
+            }
+            if delta_open > delta_close {
+                flow_depth = delta_open - delta_close;
+            }
+            for frame in stack.iter_mut() {
+                frame.sym.end_line = idx;
+            }
+        }
+    }
+
+    if flow_depth > 0 {
+        has_error = true;
+    }
+    flush_stack(&mut stack, &mut roots);
+    (roots, has_error)
+}
+
+fn is_yaml_seq_prefix(trimmed: &str) -> bool {
+    trimmed == "-" || trimmed.starts_with("- ") || trimmed.starts_with("-\t")
+}
+
+fn strip_yaml_seq_prefix(trimmed: &str) -> Option<&str> {
+    if let Some(rest) = trimmed.strip_prefix("- ") {
+        Some(rest.trim_start())
+    } else if let Some(rest) = trimmed.strip_prefix("-\t") {
+        Some(rest.trim_start())
+    } else {
+        None
+    }
+}
+
+/// Parses a YAML mapping key at the start of `s`.
+/// Returns `Some(slice_after_colon)` when `s` starts with a mapping key.
+fn parse_yaml_mapping_key(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    let first = *bytes.first()?;
+    if matches!(
+        first,
+        b'#' | b'?' | b'&' | b'*' | b'!' | b'%' | b'{' | b'[' | b'-'
+    ) {
+        return None;
+    }
+    if first == b'"' || first == b'\'' {
+        let quote = first;
+        let mut i = 1;
+        let mut closed = false;
+        while i < bytes.len() {
+            if quote == b'"' && bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if quote == b'\'' && bytes[i] == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == quote {
+                closed = true;
+                i += 1;
+                break;
+            }
+            i += 1;
+        }
+        if !closed {
+            return None;
+        }
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+            i += 1;
+        }
+        if bytes.get(i) == Some(&b':')
+            && bytes
+                .get(i + 1)
+                .is_none_or(|b| matches!(b, b' ' | b'\t' | b'\r'))
+        {
+            return Some(&s[i + 1..]);
+        }
+        return None;
+    }
+
+    // Unquoted mapping key: look for `:` followed by whitespace or EOL.
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b':'
+            && i > 0
+            && bytes
+                .get(i + 1)
+                .is_none_or(|b| matches!(b, b' ' | b'\t' | b'\r'))
+        {
+            return Some(&s[i + 1..]);
+        }
+        if bytes[i] == b'#' && i > 0 && matches!(bytes[i - 1], b' ' | b'\t') {
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn strip_yaml_inline_comment(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'#' if i == 0 || matches!(bytes[i - 1], b' ' | b'\t') => return &s[..i],
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    s
+}
+
+fn is_yaml_block_scalar_indicator(val: &str) -> bool {
+    let mut chars = val.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !matches!(first, '|' | '>') {
+        return false;
+    }
+    chars.all(|c| matches!(c, '-' | '+' | '1'..='9'))
+}
+
+fn scan_yaml_flow_delimiters(s: &str) -> (usize, usize, bool) {
+    let bytes = s.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut opens = 0usize;
+    let mut closes = 0usize;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'#' if i == 0 || matches!(bytes[i - 1], b' ' | b'\t') => break,
+                b'{' | b'[' => opens += 1,
+                b'}' | b']' => closes += 1,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    (opens, closes, in_single || in_double)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TomlMultiline {
+    None,
+    BasicTriple,
+    LiteralTriple,
+}
+
+fn extract_toml_symbols(lines: &[String]) -> (Vec<OutlineSymbol>, bool) {
+    let source = lines.join("\n");
+    if source.trim().is_empty() {
+        return (Vec::new(), false);
+    }
+    let has_error = source.parse::<toml_edit::DocumentMut>().is_err();
+
+    let mut roots: Vec<OutlineSymbol> = Vec::new();
+    let mut current_table: Option<OutlineSymbol> = None;
+    let mut multiline = TomlMultiline::None;
+    let mut bracket_depth: usize = 0;
+    let mut brace_depth: usize = 0;
+
+    let extend_active_end =
+        |idx: usize, roots: &mut Vec<OutlineSymbol>, current_table: &mut Option<OutlineSymbol>| {
+            if let Some(table) = current_table.as_mut() {
+                table.end_line = idx;
+                if let Some(last_child) = table.children.last_mut() {
+                    last_child.end_line = idx;
+                }
+            } else if let Some(last_root) = roots.last_mut() {
+                last_root.end_line = idx;
+            }
+        };
+
+    for (idx, line) in lines.iter().enumerate() {
+        let inside_value = multiline != TomlMultiline::None || bracket_depth > 0 || brace_depth > 0;
+
+        if inside_value {
+            extend_active_end(idx, &mut roots, &mut current_table);
+            scan_toml_value_state(line, &mut multiline, &mut bracket_depth, &mut brace_depth);
+            continue;
+        }
+
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+
+        if is_toml_table_header(trimmed) {
+            if let Some(prev) = current_table.take() {
+                roots.push(prev);
+            }
+            current_table = Some(OutlineSymbol {
+                start_line: idx,
+                end_line: idx,
+                children: Vec::new(),
+            });
+            continue;
+        }
+
+        if let Some(rhs) = split_toml_key_value(trimmed) {
+            let sym = OutlineSymbol {
+                start_line: idx,
+                end_line: idx,
+                children: Vec::new(),
+            };
+            if let Some(table) = current_table.as_mut() {
+                table.end_line = idx;
+                table.children.push(sym);
+            } else {
+                roots.push(sym);
+            }
+            scan_toml_value_state(rhs, &mut multiline, &mut bracket_depth, &mut brace_depth);
+        } else if let Some(table) = current_table.as_mut() {
+            table.end_line = idx;
+        }
+    }
+
+    if let Some(prev) = current_table.take() {
+        roots.push(prev);
+    }
+
+    (roots, has_error)
+}
+
+fn is_toml_table_header(trimmed: &str) -> bool {
+    if !trimmed.starts_with('[') {
+        return false;
+    }
+    let is_array_table = trimmed.starts_with("[[");
+    let start = if is_array_table { 2 } else { 1 };
+    let bytes = trimmed.as_bytes();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut i = start;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b']' => {
+                    if is_array_table {
+                        if bytes.get(i + 1) != Some(&b']') {
+                            return false;
+                        }
+                        let inner = trimmed[start..i].trim();
+                        let tail = trimmed[i + 2..].trim();
+                        return !inner.is_empty() && (tail.is_empty() || tail.starts_with('#'));
+                    }
+                    let inner = trimmed[start..i].trim();
+                    let tail = trimmed[i + 1..].trim();
+                    return !inner.is_empty() && (tail.is_empty() || tail.starts_with('#'));
+                }
+                b'#' => return false,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn split_toml_key_value(trimmed: &str) -> Option<&str> {
+    let bytes = trimmed.as_bytes();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_double {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else {
+            match b {
+                b'"' => in_double = true,
+                b'\'' => in_single = true,
+                b'=' if i > 0 => return Some(&trimmed[i + 1..]),
+                b'#' => return None,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn scan_toml_value_state(
+    s: &str,
+    multiline: &mut TomlMultiline,
+    bracket_depth: &mut usize,
+    brace_depth: &mut usize,
+) {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut in_basic_single = false;
+    let mut in_literal_single = false;
+
+    while i < bytes.len() {
+        match *multiline {
+            TomlMultiline::BasicTriple => {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i..].starts_with(b"\"\"\"") {
+                    *multiline = TomlMultiline::None;
+                    i += 3;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            TomlMultiline::LiteralTriple => {
+                if bytes[i..].starts_with(b"'''") {
+                    *multiline = TomlMultiline::None;
+                    i += 3;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            TomlMultiline::None => {}
+        }
+
+        if in_basic_single {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_basic_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_literal_single {
+            if bytes[i] == b'\'' {
+                in_literal_single = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if bytes[i..].starts_with(b"\"\"\"") {
+            *multiline = TomlMultiline::BasicTriple;
+            i += 3;
+            continue;
+        }
+        if bytes[i..].starts_with(b"'''") {
+            *multiline = TomlMultiline::LiteralTriple;
+            i += 3;
+            continue;
+        }
+
+        match bytes[i] {
+            b'"' => in_basic_single = true,
+            b'\'' => in_literal_single = true,
+            b'#' => break,
+            b'[' => *bracket_depth += 1,
+            b']' => *bracket_depth = bracket_depth.saturating_sub(1),
+            b'{' => *brace_depth += 1,
+            b'}' => *brace_depth = brace_depth.saturating_sub(1),
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
 fn is_glob_pattern(s: &str) -> bool {
     s.contains('*') || s.contains('?') || s.contains('[') || s.contains('{')
 }
@@ -1156,4 +2017,269 @@ mod tests {
         assert!(eng.registry.lock().unwrap().allocated_count() > 0);
     }
 
+    #[test]
+    fn outlines_json_yaml_toml_with_depth_spans_edits_and_resilience() {
+        let ws = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+
+        fs::write(
+            ws.path().join("package.json"),
+            r#"{
+  "name": "toolbox",
+  "scripts": {
+    "build": "cargo build",
+    "test": "cargo test"
+  },
+  "tasks": [
+    {
+      "label": "check",
+      "command": "cargo clippy"
+    }
+  ]
+}
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            ws.path().join("ci.yml"),
+            r#"name: CI
+on:
+  push:
+    branches:
+      - main
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Script
+        run: |
+          echo "fake_key: not_a_symbol"
+          cargo test
+---
+second_doc:
+  nested_key: true
+"#,
+        )
+        .unwrap();
+
+        fs::write(
+            ws.path().join("Cargo.toml"),
+            r#"# workspace manifest
+top_key = "hello"
+
+[package]
+name = "demo"
+description = """
+[not_a_table]
+fake_key = 123
+"""
+
+[dependencies]
+serde = { version = "1", features = [
+  "derive"
+] }
+
+[[bin]]
+name = "demo-bin"
+path = "src/main.rs"
+"#,
+        )
+        .unwrap();
+
+        // Excluded lockfiles must still be skipped by directory outline.
+        fs::write(ws.path().join("package-lock.json"), r#"{"name": "lock"}"#).unwrap();
+        fs::write(ws.path().join("Cargo.lock"), "version = 3\n").unwrap();
+
+        // Empty / scalar / malformed edge cases.
+        fs::write(ws.path().join("scalar.json"), "42\n").unwrap();
+        fs::write(
+            ws.path().join("bad.json"),
+            "{\n  \"ok\": 1,\n  \"broken\": \n}\n",
+        )
+        .unwrap();
+        fs::write(ws.path().join("bad.toml"), "[broken\nvalid_key = 1\n").unwrap();
+        fs::write(ws.path().join("bad.yaml"), "root:\n\tbad_tab: 1\n").unwrap();
+
+        assert_eq!(
+            detect_language(Path::new("a.JSON")),
+            Some(OutlineLang::Json)
+        );
+        assert_eq!(
+            detect_language(Path::new("a.yaml")),
+            Some(OutlineLang::Yaml)
+        );
+        assert_eq!(detect_language(Path::new("a.YML")), Some(OutlineLang::Yaml));
+        assert_eq!(
+            detect_language(Path::new("a.TOML")),
+            Some(OutlineLang::Toml)
+        );
+
+        let eng = HashlineEngine::open(
+            Some(ws.path().to_path_buf()),
+            None,
+            false,
+            Some(state.path()),
+            "outline-structured",
+        )
+        .unwrap();
+
+        // 1. JSON: depth=0 hides nested children with `[N nested]`; depth=2 shows nested keys.
+        let json_d0 = execute_outline(
+            &eng,
+            &OutlineRequest {
+                path: "package.json".into(),
+                depth: 0,
+                anchors: Some(false),
+            },
+        )
+        .unwrap();
+        assert_eq!(json_d0.structured_content["language"], "JSON");
+        let j0_text = json_d0.structured_content["text"].as_str().unwrap();
+        assert!(j0_text.contains("3:   \"scripts\": {"));
+        assert!(j0_text.contains("  [limit 4]"));
+        assert!(j0_text.contains("  [2 nested]"));
+        assert!(!j0_text.contains("\"build\""));
+
+        let json_d2 = execute_outline(
+            &eng,
+            &OutlineRequest {
+                path: "package.json".into(),
+                depth: 2,
+                anchors: Some(false),
+            },
+        )
+        .unwrap();
+        let j2_text = json_d2.structured_content["text"].as_str().unwrap();
+        assert!(j2_text.contains("4:     \"build\": \"cargo build\","));
+        assert!(j2_text.contains("9:       \"label\": \"check\","));
+
+        // 2. YAML: respects depth, multi-doc `---`, sequence-of-mappings, ignores block scalar body.
+        let yaml_out = execute_outline(
+            &eng,
+            &OutlineRequest {
+                path: "ci.yml".into(),
+                depth: 4,
+                anchors: Some(false),
+            },
+        )
+        .unwrap();
+        assert_eq!(yaml_out.structured_content["language"], "YAML");
+        let y_text = yaml_out.structured_content["text"].as_str().unwrap();
+        assert!(y_text.contains("1: name: CI"));
+        assert!(y_text.contains("6: jobs:"));
+        assert!(y_text.contains("10:       - name: Checkout"));
+        assert!(y_text.contains("17: second_doc:"));
+        assert!(y_text.contains("18:   nested_key: true"));
+        assert!(
+            !y_text.contains("fake_key"),
+            "block scalar content must not be outlined:\n{y_text}"
+        );
+
+        // 3. TOML: top-level key, [table], [[array.of.tables]], multi-line string ignored, anchored edit works.
+        let toml_out = execute_outline(
+            &eng,
+            &OutlineRequest {
+                path: "Cargo.toml".into(),
+                depth: 2,
+                anchors: Some(true),
+            },
+        )
+        .unwrap();
+        assert_eq!(toml_out.structured_content["language"], "TOML");
+        let t_text = toml_out.structured_content["text"].as_str().unwrap();
+        assert!(t_text.contains("top_key = \"hello\""));
+        assert!(t_text.contains("[package]"));
+        assert!(t_text.contains("[dependencies]"));
+        assert!(t_text.contains("[[bin]]"));
+        assert!(
+            !t_text.contains("[not_a_table]") && !t_text.contains("fake_key"),
+            "TOML multiline string interior must not be outlined:\n{t_text}"
+        );
+        // Directly edit a TOML outline anchor without calling read!
+        let toml_rows = toml_out.structured_content["lines"].as_array().unwrap();
+        let top_row = toml_rows
+            .iter()
+            .find(|r| r["text"].as_str().unwrap().contains("top_key"))
+            .unwrap();
+        let top_anchor = top_row["anchor"].as_str().unwrap().to_string();
+        execute_replace(
+            &eng,
+            &ReplaceRequest {
+                remove_from: top_anchor.clone(),
+                remove_to: top_anchor,
+                text: "top_key = \"updated\"".into(),
+                path: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            fs::read_to_string(ws.path().join("Cargo.toml"))
+                .unwrap()
+                .contains("top_key = \"updated\"")
+        );
+
+        // 4. Directory outline includes JSON/YAML/TOML and excludes lockfiles.
+        let dir_out = execute_outline(
+            &eng,
+            &OutlineRequest {
+                path: ".".into(),
+                depth: 1,
+                anchors: Some(false),
+            },
+        )
+        .unwrap();
+        let outlined_paths: Vec<&str> = dir_out.structured_content["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["path"].as_str().unwrap())
+            .collect();
+        assert!(outlined_paths.contains(&"package.json"));
+        assert!(outlined_paths.contains(&"ci.yml"));
+        assert!(outlined_paths.contains(&"Cargo.toml"));
+        assert!(!outlined_paths.contains(&"package-lock.json"));
+        assert!(!outlined_paths.contains(&"Cargo.lock"));
+
+        // 5. Scalar JSON falls back cleanly; malformed JSON/TOML/YAML emit syntax-error notice without failing.
+        let scalar = execute_outline(
+            &eng,
+            &OutlineRequest {
+                path: "scalar.json".into(),
+                depth: 2,
+                anchors: Some(false),
+            },
+        )
+        .unwrap();
+        assert!(
+            scalar.structured_content["notices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|n| n.as_str().unwrap().contains("no JSON keys found"))
+        );
+
+        for malformed in ["bad.json", "bad.toml", "bad.yaml"] {
+            let res = execute_outline(
+                &eng,
+                &OutlineRequest {
+                    path: malformed.into(),
+                    depth: 2,
+                    anchors: Some(false),
+                },
+            )
+            .unwrap();
+            assert!(
+                res.structured_content["notices"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|n| n.as_str().unwrap().contains("syntax errors")),
+                "expected syntax error notice for {malformed}, got: {:?}",
+                res.structured_content["notices"]
+            );
+        }
+    }
 }
