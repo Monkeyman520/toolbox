@@ -3,6 +3,8 @@ use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -304,7 +306,7 @@ text(editErr + "\n" + "A".repeat(200_000));
     assert_eq!(resp["result"]["isError"], false);
 
     let content = resp["result"]["content"].as_array().unwrap();
-    assert_eq!(content.len(), 2);
+    assert_eq!(content.len(), 3);
     assert_eq!(content[0]["type"], "text");
     let text = content[0]["text"].as_str().unwrap();
     assert!(text.contains("matched 2 times"), "got: {text}");
@@ -315,8 +317,14 @@ text(editErr + "\n" + "A".repeat(200_000));
         "expected bounded output, len={}",
         text.len()
     );
-    assert_eq!(content[1]["type"], "image");
-    assert_eq!(content[1]["mimeType"], "image/png");
+    assert_eq!(content[1]["type"], "text");
+    let save_note = content[1]["text"].as_str().unwrap();
+    assert!(
+        save_note.starts_with("[Image saved to ") && save_note.contains("(image/png,"),
+        "expected saved image note before image block, got: {save_note}"
+    );
+    assert_eq!(content[2]["type"], "image");
+    assert_eq!(content[2]["mimeType"], "image/png");
 
     // File must remain untouched after ambiguous edit failure.
     assert_eq!(fs::read_to_string(&dup_file).unwrap(), "foo\nmiddle\nfoo\n");
@@ -1051,4 +1059,687 @@ fn e2e_p0_6_strict_options_microtask_timeout_and_live_mcp_cancel() {
         "MCP server shutdown waited for cancelled bash child: {:?}",
         cancel_started.elapsed()
     );
+}
+
+fn is_pid_alive_os(pid: u32) -> bool {
+    #[cfg(unix)]
+    {
+        // `kill -0 <pid>` works without adding libc to integration tests.
+        Command::new("kill")
+            .args(["-0", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(windows)]
+    {
+        let output = Command::new("tasklist")
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .output();
+        match output {
+            Ok(out) => String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\"")),
+            Err(_) => false,
+        }
+    }
+}
+
+#[test]
+fn e2e_p1_1_store_load_mcp_session_atomic_rollback_and_cli_store_file() {
+    let dir = TempDir::new().unwrap();
+
+    // 1. MCP in-memory session: store -> load copy isolation -> throw rollback -> exit commit -> undefined delete.
+    let mut child = Command::new(codemode_bin())
+        .args(["mcp", "--cwd"])
+        .arg(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    let mut send_call = |id: u64, code: &str| -> Value {
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": { "name": "codemode", "arguments": { "code": code } }
+            })
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(line.trim()).unwrap()
+    };
+
+    let r1 = send_call(1, r#"store("cursor", { page: 2 }); return "saved";"#);
+    assert_eq!(r1["result"]["isError"], false);
+
+    let r2 = send_call(
+        2,
+        r#"const c = load("cursor") as any; c.page = 99; return load("cursor");"#,
+    );
+    assert_eq!(r2["result"]["isError"], false);
+    let r2_text = r2["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(r2_text.contains("\"page\": 2"), "r2:\n{r2_text}");
+    assert!(!r2_text.contains("99"), "r2:\n{r2_text}");
+
+    let r3 = send_call(3, r#"store("bad", 1); throw new Error("boom");"#);
+    assert_eq!(r3["result"]["isError"], true);
+
+    let r4 = send_call(
+        4,
+        r#"const out = { cursor: load("cursor"), badMissing: load("bad") === undefined }; store("from_exit", 7); text(JSON.stringify(out)); exit();"#,
+    );
+    assert_eq!(r4["result"]["isError"], false);
+    let r4_text = r4["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(r4_text.contains("\"page\":2"), "r4:\n{r4_text}");
+    assert!(r4_text.contains("\"badMissing\":true"), "r4:\n{r4_text}");
+
+    let r5 = send_call(
+        5,
+        r#"const fe = load("from_exit"); store("cursor", undefined); return { fe, deleted: load("cursor") === undefined };"#,
+    );
+    assert_eq!(r5["result"]["isError"], false);
+    let r5_text = r5["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(r5_text.contains("\"fe\": 7"), "r5:\n{r5_text}");
+    assert!(r5_text.contains("\"deleted\": true"), "r5:\n{r5_text}");
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+
+    // 2. CLI `codemode exec --store-file` & `CODEMODE_STORE_FILE` persistence across processes + MCP restart.
+    let store_file = dir.path().join("state").join("kv.json");
+
+    let e1 = Command::new(codemode_bin())
+        .args(["exec", "--json", "--cwd"])
+        .arg(dir.path())
+        .arg("--store-file")
+        .arg(&store_file)
+        .args(["--code", r#"store("cursor", { page: 2 }); return "ok";"#])
+        .output()
+        .unwrap();
+    assert!(e1.status.success());
+    assert!(store_file.exists());
+
+    // Failed exec must not pollute store file.
+    let e2 = Command::new(codemode_bin())
+        .args(["exec", "--json", "--cwd"])
+        .arg(dir.path())
+        .env("CODEMODE_STORE_FILE", &store_file)
+        .args(["--code", r#"store("bad", 123); throw new Error("nope");"#])
+        .output()
+        .unwrap();
+    assert!(!e2.status.success());
+
+    // Subsequent MCP server started with --store-file reads cursor and does not see bad.
+    let mut mcp2 = Command::new(codemode_bin())
+        .args(["mcp", "--cwd"])
+        .arg(dir.path())
+        .arg("--store-file")
+        .arg(&store_file)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin2 = mcp2.stdin.take().unwrap();
+    let mut reader2 = BufReader::new(mcp2.stdout.take().unwrap());
+    writeln!(
+        stdin2,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "codemode",
+                "arguments": {
+                    "code": r#"return { cursor: load("cursor"), badMissing: load("bad") === undefined };"#
+                }
+            }
+        })
+    )
+    .unwrap();
+    stdin2.flush().unwrap();
+    let mut line2 = String::new();
+    reader2.read_line(&mut line2).unwrap();
+    let resp2: Value = serde_json::from_str(line2.trim()).unwrap();
+    assert_eq!(resp2["result"]["isError"], false);
+    let txt2 = resp2["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(txt2.contains("\"page\": 2"), "txt2:\n{txt2}");
+    assert!(txt2.contains("\"badMissing\": true"), "txt2:\n{txt2}");
+
+    drop(stdin2);
+    assert!(mcp2.wait().unwrap().success());
+}
+
+#[test]
+fn e2e_p1_1_store_caps_and_concurrent_mcp_delta_merge() {
+    let dir = TempDir::new().unwrap();
+    let mut child = Command::new(codemode_bin())
+        .args(["mcp", "--cwd"])
+        .arg(dir.path())
+        .args(["--max-concurrent", "2"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    // Submit 2 concurrent calls writing disjoint keys.
+    #[cfg(windows)]
+    let short_wait = "ping -n 2 127.0.0.1 >nul";
+    #[cfg(not(windows))]
+    let short_wait = "sleep 0.15";
+
+    for (id, key, val) in [(1, "k_a", "alpha"), (2, "k_b", "beta")] {
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {
+                    "name": "codemode",
+                    "arguments": {
+                        "code": format!(r#"await tools.bash({{ command: "{short_wait}" }}); store("{key}", "{val}"); return "{val}";"#)
+                    }
+                }
+            })
+        )
+        .unwrap();
+    }
+    stdin.flush().unwrap();
+
+    for _ in 0..2 {
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let resp: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(resp["result"]["isError"], false, "resp: {resp}");
+    }
+
+    // Verify both concurrent writes merged and RangeError cap works.
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "codemode",
+                "arguments": {
+                    "code": r#"
+let capOk = false;
+try { store("tooBig", "x".repeat(262144)); } catch (e) { capOk = e instanceof RangeError; }
+return { a: load("k_a"), b: load("k_b"), capOk };
+"#
+                }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let resp3: Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(resp3["result"]["isError"], false);
+    let txt3 = resp3["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(txt3.contains("\"a\": \"alpha\""), "txt3:\n{txt3}");
+    assert!(txt3.contains("\"b\": \"beta\""), "txt3:\n{txt3}");
+    assert!(txt3.contains("\"capOk\": true"), "txt3:\n{txt3}");
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn e2e_p1_2_image_multi_format_magic_bytes_dedup_spill_and_type_errors() {
+    let dir = TempDir::new().unwrap();
+    let png_bytes: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDRcodemode_e2e_png_image";
+    let jpeg_bytes: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+    fs::write(dir.path().join("sample.png"), png_bytes).unwrap();
+
+    let png_b64 = BASE64_STANDARD.encode(png_bytes);
+    let jpeg_b64 = BASE64_STANDARD.encode(jpeg_bytes);
+    let fake_b64 = BASE64_STANDARD.encode(b"fake png payload");
+
+    let script = format!(
+        r#"
+// Emit PNG via data: URI (spoofed as image/jpeg), MCP image block (JPEG spoofed as image/gif), and local path.
+image("data:image/jpeg;base64,{png_b64}");
+image({{ type: "image", data: "{jpeg_b64}", mimeType: "image/gif" }});
+image("sample.png");
+
+let httpsErr = false;
+try {{ image("https://example.com/pic.png"); }} catch (e) {{ httpsErr = e instanceof TypeError; }}
+
+let fakeErr = false;
+try {{ image("data:image/png;base64,{fake_b64}"); }} catch (e) {{ fakeErr = e instanceof TypeError; }}
+
+return {{ httpsErr, fakeErr }};
+"#
+    );
+
+    let mut child = Command::new(codemode_bin())
+        .args(["mcp", "--cwd"])
+        .arg(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "codemode", "arguments": { "code": script } }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let resp: Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(resp["result"]["isError"], false, "resp: {resp}");
+
+    let content = resp["result"]["content"].as_array().unwrap();
+    // [0] report text, [1] saved note 1, [2] image 1 (PNG), [3] saved note 2, [4] image 2 (JPEG), [5] saved note 3, [6] image 3 (PNG)
+    assert_eq!(content.len(), 7, "content: {content:#?}");
+
+    let report = content[0]["text"].as_str().unwrap();
+    assert!(report.contains("\"httpsErr\": true"), "report:\n{report}");
+    assert!(report.contains("\"fakeErr\": true"), "report:\n{report}");
+
+    let note1 = content[1]["text"].as_str().unwrap();
+    let note2 = content[3]["text"].as_str().unwrap();
+    let note3 = content[5]["text"].as_str().unwrap();
+
+    assert!(
+        note1.starts_with("[Image saved to ") && note1.contains("(image/png,"),
+        "note1: {note1}"
+    );
+    assert!(
+        note2.starts_with("[Image saved to ") && note2.contains("(image/jpeg,"),
+        "note2: {note2}"
+    );
+    assert_eq!(
+        note1, note3,
+        "identical PNG bytes should dedup to the same saved temp file"
+    );
+
+    assert_eq!(content[2]["type"], "image");
+    assert_eq!(content[2]["mimeType"], "image/png");
+    assert_eq!(content[4]["type"], "image");
+    assert_eq!(content[4]["mimeType"], "image/jpeg");
+    assert_eq!(content[6]["type"], "image");
+    assert_eq!(content[6]["mimeType"], "image/png");
+
+    // Extract saved temp path from note1 and verify file exists with exact PNG bytes.
+    let path1 = note1
+        .strip_prefix("[Image saved to ")
+        .unwrap()
+        .split(" (")
+        .next()
+        .unwrap();
+    assert_eq!(fs::read(path1).unwrap(), png_bytes);
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn e2e_p1_3_mcp_cancel_reaps_bash_process_promptly_and_cleans_unawaited() {
+    let dir = TempDir::new().unwrap();
+    let cancel_pid_file = dir.path().join("cancel.pid");
+    let bg_pid_file = dir.path().join("bg.pid");
+
+    #[cfg(windows)]
+    let cancel_cmd = "powershell -NoProfile -Command Set-Content -Path cancel.pid -Value $PID -NoNewline; Start-Sleep -Seconds 30";
+    #[cfg(not(windows))]
+    let cancel_cmd = "echo $$ > cancel.pid && exec sleep 30";
+
+    #[cfg(windows)]
+    let bg_cmd = "powershell -NoProfile -Command Set-Content -Path bg.pid -Value $PID -NoNewline; Start-Sleep -Seconds 30";
+    #[cfg(not(windows))]
+    let bg_cmd = "echo $$ > bg.pid && exec sleep 30";
+
+    let mut child = Command::new(codemode_bin())
+        .args(["mcp", "--cwd"])
+        .arg(dir.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    // 1. Launch slow bash call, wait until OS child writes its PID file, then send notifications/cancelled.
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": "cancel-me",
+            "method": "tools/call",
+            "params": {
+                "name": "codemode",
+                "arguments": {
+                    "code": format!(r#"await tools.bash({{ command: "{cancel_cmd}", timeout_ms: 30000 }});"#)
+                }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    let wait_start = Instant::now();
+    let mut cancel_pid: Option<u32> = None;
+    while wait_start.elapsed() < Duration::from_secs(8) {
+        if let Ok(raw) = fs::read_to_string(&cancel_pid_file)
+            && let Ok(pid) = raw.trim().parse::<u32>()
+        {
+            cancel_pid = Some(pid);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let cancel_pid = cancel_pid.expect("cancel.pid should have been written by spawned bash child");
+
+    let cancelled_at = Instant::now();
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": "cancel-me", "reason": "p1 e2e cancel" }
+        })
+    )
+    .unwrap();
+
+    // Send a second call that launches an unawaited bash child and returns immediately once bg.pid appears.
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": "unawaited-1",
+            "method": "tools/call",
+            "params": {
+                "name": "codemode",
+                "arguments": {
+                    "code": format!(
+                        r#"
+const _bg = tools.bash({{ command: "{bg_cmd}", timeout_ms: 30000 }});
+for (let i = 0; i < 60; i++) {{
+  try {{
+    const r = await tools.read({{ path: "bg.pid" }});
+    if (r.kind === "text" && r.content.trim().length > 0) return r.content.trim();
+  }} catch {{}}
+  await tools.bash({{ command: "echo wait" }});
+}}
+throw new Error("bg.pid never appeared");
+"#
+                    )
+                }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    // Wait up to 1s for the cancelled child PID to die in OS process table.
+    while cancelled_at.elapsed() < Duration::from_secs(1) && is_pid_alive_os(cancel_pid) {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        !is_pid_alive_os(cancel_pid),
+        "cancelled bash child PID {cancel_pid} survived > 1s after notifications/cancelled"
+    );
+
+    // First response on stdout MUST be "unawaited-1" ("cancel-me" suppressed per MCP 2025-03-26).
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let resp: Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(
+        resp["id"], "unawaited-1",
+        "cancelled request must be suppressed"
+    );
+    assert_eq!(resp["result"]["isError"], false, "resp: {resp}");
+
+    let bg_pid: u32 = fs::read_to_string(&bg_pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        !is_pid_alive_os(bg_pid),
+        "unawaited bash child PID {bg_pid} must be reaped before MCP response is emitted"
+    );
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn e2e_p1_3_mcp_fifo_concurrency_admission_queued_cancel_timeout_and_tools_list() {
+    let dir = TempDir::new().unwrap();
+
+    // Invalid concurrency flags/env must fail startup cleanly.
+    let bad_cli = Command::new(codemode_bin())
+        .args(["mcp", "--max-concurrent", "0"])
+        .output()
+        .unwrap();
+    assert!(!bad_cli.status.success());
+
+    let bad_env = Command::new(codemode_bin())
+        .args(["mcp"])
+        .env("CODEMODE_MAX_CONCURRENT", "0")
+        .output()
+        .unwrap();
+    assert!(!bad_env.status.success());
+
+    // Start MCP server via CODEMODE_MAX_CONCURRENT=1 to verify env var + strict FIFO + queued cancel/timeout + tools/list.
+    let mut child = Command::new(codemode_bin())
+        .args(["mcp", "--cwd"])
+        .arg(dir.path())
+        .env("CODEMODE_MAX_CONCURRENT", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    // Verify tools/list documents store(), load(), and ImageInput.
+    writeln!(
+        stdin,
+        "{}",
+        json!({ "jsonrpc": "2.0", "id": "list-1", "method": "tools/list" })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    let list_resp: Value = serde_json::from_str(line.trim()).unwrap();
+    let desc = list_resp["result"]["tools"][0]["description"]
+        .as_str()
+        .unwrap();
+    assert!(desc.contains("declare function store("), "desc:\n{desc}");
+    assert!(desc.contains("declare function load("), "desc:\n{desc}");
+    assert!(desc.contains("type ImageInput ="), "desc:\n{desc}");
+
+    #[cfg(windows)]
+    let hold_cmd = "ping -n 2 127.0.0.1 >nul";
+    #[cfg(not(windows))]
+    let hold_cmd = "sleep 0.6";
+
+    // Submit 5 requests back-to-back while max_concurrent=1:
+    // - r1: holds the single slot ~600-1000ms and records "r1"
+    // - r2_cancel: queued, then cancelled via notifications/cancelled (must NOT run or emit response)
+    // - r3_timeout: queued with timeout_ms=100 (must time out in queue without running QuickJS)
+    // - r4: queued, must run after r1 and record "r4"
+    // - r5: queued, must run after r4 and record "r5" (proving strict FIFO)
+    let append_script = |label: &str, hold: bool| -> String {
+        let wait_part = if hold {
+            format!(r#"await tools.bash({{ command: "{hold_cmd}" }});"#)
+        } else {
+            String::new()
+        };
+        format!(
+            r#"
+const prev = (load("order") as string[]) ?? [];
+prev.push("{label}");
+store("order", prev);
+{wait_part}
+return "{label}";
+"#
+        )
+    };
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": "r1",
+            "method": "tools/call",
+            "params": { "name": "codemode", "arguments": { "code": append_script("r1", true) } }
+        })
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": "r2_cancel",
+            "method": "tools/call",
+            "params": { "name": "codemode", "arguments": { "code": append_script("r2_cancel", false) } }
+        })
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": "r3_timeout",
+            "method": "tools/call",
+            "params": {
+                "name": "codemode",
+                "arguments": {
+                    "code": append_script("r3_timeout", false),
+                    "timeout_ms": 100
+                }
+            }
+        })
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": "r4",
+            "method": "tools/call",
+            "params": { "name": "codemode", "arguments": { "code": append_script("r4", false) } }
+        })
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": "r5",
+            "method": "tools/call",
+            "params": { "name": "codemode", "arguments": { "code": append_script("r5", false) } }
+        })
+    )
+    .unwrap();
+    // Immediately cancel r2_cancel while it is queued behind r1.
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/cancelled",
+            "params": { "requestId": "r2_cancel", "reason": "cancel while queued" }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    // Expect exactly 4 responses: r3_timeout (timeout), r1, r4, r5 (r2_cancel suppressed).
+    let mut responses: Vec<Value> = Vec::new();
+    for _ in 0..4 {
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        responses.push(serde_json::from_str(line.trim()).unwrap());
+    }
+
+    assert!(
+        responses.iter().all(|r| r["id"] != "r2_cancel"),
+        "cancelled queued request must not emit response: {responses:#?}"
+    );
+
+    let r3 = responses
+        .iter()
+        .find(|r| r["id"] == "r3_timeout")
+        .expect("expected r3_timeout response");
+    assert_eq!(r3["result"]["isError"], true);
+    let r3_txt = r3["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        r3_txt.contains("timeout:") && r3_txt.contains("concurrency slot"),
+        "expected queue timeout report, got:\n{r3_txt}"
+    );
+
+    // Check recorded execution order in store(): must be strictly ["r1", "r4", "r5"].
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": "check-order",
+            "method": "tools/call",
+            "params": { "name": "codemode", "arguments": { "code": r#"return load("order");"# } }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let order_resp: Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(order_resp["result"]["isError"], false);
+    let order_txt = order_resp["result"]["content"][0]["text"].as_str().unwrap();
+    let expected_json = "[\n  \"r1\",\n  \"r4\",\n  \"r5\"\n]";
+    assert!(
+        order_txt.contains(expected_json),
+        "expected strict FIFO order [r1, r4, r5], got:\n{order_txt}"
+    );
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
 }
