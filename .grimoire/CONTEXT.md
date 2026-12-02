@@ -3,7 +3,7 @@
 ## Concepts
 
 ### CodeMode
-- **Definition:** A Pi-parity (`pi.dev` / `@earendil-works/pi-codemode`) execution paradigm where an LLM invokes a single primary tool (`codemode`) by submitting a JavaScript or TypeScript script evaluated inside an isolated, per-call embedded QuickJS sandbox. Scripts have no raw OS, filesystem, network, or Node/Bun standard library access and interact with the host solely through injected async local primitives (`tools.read`, `tools.write`, `tools.edit`, `tools.bash`) and output helpers (`text`, `image`), keeping intermediate payloads inside sandbox memory ("no context tax").
+- **Definition:** A Pi-parity (`pi.dev` / `@earendil-works/pi-codemode`) execution paradigm where an LLM invokes a single primary tool (`codemode`) by submitting a JavaScript or TypeScript script evaluated inside an isolated, per-call embedded QuickJS sandbox. Scripts have no raw OS, filesystem, network, or Node/Bun standard library access and interact with the host solely through injected async local primitives (`tools.read`, `tools.write`, `tools.edit`, `tools.bash`), synchronous cross-call KV state (`store`, `load` with atomic commit-on-success and optional JSON file persistence), and output/control helpers (`text`, `image` with magic-byte verification and content-deduped temp spill, `exit`), keeping intermediate payloads inside sandbox memory ("no context tax") under FIFO concurrency admission and deterministic cancellation/subprocess reaping.
 - **Synonyms:** Pi CodeMode, `codemode`
 - **Relationships:**
   - belongs to `toolbox`
