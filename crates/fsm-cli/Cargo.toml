@@ -1,7 +1,7 @@
 [package]
 name = "fsm-cli"
 description = "High-throughput large file split, verify, and fault-tolerant merge CLI"
-version.workspace = true
+version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 authors.workspace = true
