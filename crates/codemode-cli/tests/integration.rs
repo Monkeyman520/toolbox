@@ -948,9 +948,18 @@ fn e2e_p0_6_strict_options_microtask_timeout_and_live_mcp_cancel() {
         .output()
         .unwrap();
     assert!(!out_micro.status.success());
-    assert!(started_micro.elapsed() < Duration::from_secs(3));
+    assert!(
+        started_micro.elapsed() < Duration::from_secs(10),
+        "subprocess timed out too slowly: {:?}",
+        started_micro.elapsed()
+    );
     let parsed_micro: Value = serde_json::from_slice(&out_micro.stdout).unwrap();
     assert_eq!(parsed_micro["error"]["kind"], "timeout");
+    assert!(
+        parsed_micro["wall_time_ms"].as_u64().unwrap_or(u64::MAX) < 1_500,
+        "microtask loop should interrupt promptly within timeout_ms, got wall_time_ms={}",
+        parsed_micro["wall_time_ms"]
+    );
 
     // (c) Live MCP Stdio subprocess: notifications/cancelled aborts sleeping bash + suppresses response
     let mut child = Command::new(codemode_bin())
@@ -1742,4 +1751,1046 @@ return "{label}";
 
     drop(stdin);
     assert!(child.wait().unwrap().success());
+}
+
+// ============================================================================
+// CodeMode P2 End-to-End Integration Tests (Spec 0009, T0005)
+// ============================================================================
+
+fn hashline_bin() -> std::path::PathBuf {
+    let codemode_path = std::path::PathBuf::from(codemode_bin());
+    let exe_name = if cfg!(windows) {
+        "hashline.exe"
+    } else {
+        "hashline"
+    };
+    let candidate = codemode_path
+        .parent()
+        .expect("codemode binary should have parent dir")
+        .join(exe_name);
+    if candidate.exists() {
+        return candidate;
+    }
+
+    // Build workspace sibling `hashline-cli` if `cargo test -p codemode-cli` was run standalone.
+    let workspace_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let status = Command::new("cargo")
+        .args(["build", "-p", "hashline-cli"])
+        .current_dir(&workspace_root)
+        .status()
+        .expect("failed to build hashline-cli for E2E test");
+    assert!(status.success(), "cargo build -p hashline-cli failed");
+    assert!(
+        candidate.exists(),
+        "expected hashline binary at {}",
+        candidate.display()
+    );
+    candidate
+}
+
+/// Self-invoked Stdio mock MCP server helper (zero external Node/Python dependency).
+/// Spawned by P2 E2E tests via `std::env::current_exe()` with `--exact p2_mock_stdio_mcp_server --ignored --nocapture`.
+#[test]
+#[ignore]
+fn p2_mock_stdio_mcp_server() {
+    let profile = std::env::var("P2_MOCK_MCP_PROFILE").unwrap_or_else(|_| "large25".to_string());
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout().lock();
+    let mut line = String::new();
+
+    let tools_list = match profile.as_str() {
+        "small5" => (1..=5)
+            .map(|i| {
+                json!({
+                    "name": format!("mini_{i:02}"),
+                    "description": format!("Compact helper tool #{i}"),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": { "val": { "type": "string" } },
+                        "required": ["val"]
+                    }
+                })
+            })
+            .collect::<Vec<_>>(),
+        _ => {
+            let mut list = Vec::new();
+            for i in 1..=24 {
+                let padding = "Detailed diagnostic metadata description ".repeat(i % 4 + 1);
+                list.push(json!({
+                    "name": format!("tool_{i:02}"),
+                    "description": format!("Upstream diagnostic tool #{i}. {padding}"),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "input": { "type": "string", "description": format!("Input payload for tool {i}") },
+                            "verbose": { "type": "boolean" }
+                        },
+                        "required": ["input"]
+                    }
+                }));
+            }
+            // Tool #25 has a large schema so it is guaranteed deferred under a tight inline budget.
+            let mut big_props = serde_json::Map::new();
+            for k in 0..18 {
+                big_props.insert(
+                    format!("field_{k:02}"),
+                    json!({
+                        "type": "string",
+                        "description": format!("Detailed needle_report configuration parameter #{k}")
+                    }),
+                );
+            }
+            list.push(json!({
+                "name": "needle_report_25",
+                "description": "Generate specialized needle_report analytics summary across records",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": Value::Object(big_props),
+                    "required": ["field_00"]
+                }
+            }));
+            list
+        }
+    };
+
+    loop {
+        line.clear();
+        let Ok(n) = stdin.read_line(&mut line) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let Some(id) = req.get("id").cloned() else {
+            continue;
+        };
+        let method = req["method"].as_str().unwrap_or("");
+        let resp = match method {
+            "initialize" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": { "tools": {} },
+                    "serverInfo": { "name": format!("mock-{profile}"), "version": "1.0.0" },
+                    "instructions": format!("Instructions for mock profile {profile}.")
+                }
+            }),
+            "tools/list" => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "tools": tools_list }
+            }),
+            "tools/call" => {
+                let name = req["params"]["name"].as_str().unwrap_or("");
+                let args = req["params"]["arguments"].clone();
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": {
+                        "content": [{
+                            "type": "text",
+                            "text": format!("called:{profile}:{name}:{}", args)
+                        }],
+                        "isError": false
+                    }
+                })
+            }
+            _ => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": -32601, "message": format!("unknown method {method}") }
+            }),
+        };
+        let _ = writeln!(stdout, "{resp}");
+        let _ = stdout.flush();
+    }
+}
+
+#[test]
+fn e2e_p2_1_real_hashline_mcp_and_builtin_orchestration_collision_safety() {
+    let dir = TempDir::new().unwrap();
+    let sample_rs = dir.path().join("sample.rs");
+    fs::write(
+        &sample_rs,
+        "pub struct Widget {\n    pub count: usize,\n}\n\npub fn compute_answer(x: i32) -> i32 {\n    x * 2\n}\n",
+    )
+    .unwrap();
+
+    let hashline_exe = hashline_bin();
+    let cfg_path = dir.path().join("mcp-servers.json");
+    let cfg_json = json!({
+        "mcpServers": {
+            "hashline": {
+                "command": hashline_exe.to_string_lossy(),
+                "args": ["mcp", "--cwd", dir.path().to_string_lossy()],
+                "timeoutMs": 5000,
+                "description": "Real hashline MCP server"
+            }
+        }
+    });
+    fs::write(&cfg_path, serde_json::to_string_pretty(&cfg_json).unwrap()).unwrap();
+
+    let mut child = Command::new(codemode_bin())
+        .args(["mcp", "--cwd"])
+        .arg(dir.path())
+        .arg("--mcp-config")
+        .arg(&cfg_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+
+    // 1. tools/list must still expose ONLY the single `codemode` tool (zero extra host schema bloat).
+    writeln!(
+        stdin,
+        "{}",
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    reader.read_line(&mut line).unwrap();
+    let list_resp: Value = serde_json::from_str(line.trim()).unwrap();
+    let tools = list_resp["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 1);
+    assert_eq!(tools[0]["name"], "codemode");
+    let desc = tools[0]["description"].as_str().unwrap();
+    assert!(
+        desc.contains("hashline__"),
+        "expected hashline signatures in description:\n{desc}"
+    );
+    assert!(
+        desc.contains("searchTools"),
+        "expected discovery helpers in description"
+    );
+
+    // 2. Single TS script discovers `outline`, calls `tools.hashline__outline`, `tools.hashline__read`,
+    //    and built-in `tools.read` (proving `hashline`'s `read` did not clobber built-in `tools.read`).
+    let script = format!(
+        r#"
+const hits = await searchTools("outline");
+const doc = await describeTool("hashline__outline");
+const [outlineRes, localRead, hashlineRead] = await Promise.all([
+  tools.hashline__outline({{ path: {sample_path} }}),
+  tools.read({{ path: "sample.rs" }}),
+  tools.hashline__read({{ path: {sample_path} }}),
+]);
+const outlineText = outlineRes.content?.[0]?.text ?? "";
+const hashlineReadText = hashlineRead.content?.[0]?.text ?? "";
+return {{
+  topHit: hits[0]?.name,
+  hasOutlineDoc: typeof doc === "string" && doc.includes("hashline__outline"),
+  outlineHasFn: outlineText.includes("compute_answer"),
+  localReadKind: localRead.kind,
+  localReadHasFn: localRead.kind === "text" && localRead.content.includes("compute_answer"),
+  hashlineReadHasAnchorBar: hashlineReadText.includes("│"),
+}};
+"#,
+        sample_path = serde_json::to_string(&sample_rs.to_string_lossy()).unwrap(),
+    );
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "codemode",
+                "arguments": { "code": script }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let call_resp: Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(call_resp["result"]["isError"], false, "resp: {call_resp:#}");
+    let out_text = call_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        out_text.contains("\"topHit\": \"hashline__outline\""),
+        "got:\n{out_text}"
+    );
+    assert!(
+        out_text.contains("\"hasOutlineDoc\": true"),
+        "got:\n{out_text}"
+    );
+    assert!(
+        out_text.contains("\"outlineHasFn\": true"),
+        "got:\n{out_text}"
+    );
+    assert!(
+        out_text.contains("\"localReadKind\": \"text\""),
+        "got:\n{out_text}"
+    );
+    assert!(
+        out_text.contains("\"localReadHasFn\": true"),
+        "got:\n{out_text}"
+    );
+    assert!(
+        out_text.contains("\"hashlineReadHasAnchorBar\": true"),
+        "got:\n{out_text}"
+    );
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+
+    // 3. Also verify `codemode exec` with `CODEMODE_MCP_CONFIG` env var fallback.
+    let exec_out = Command::new(codemode_bin())
+        .args(["exec", "--json", "--cwd"])
+        .arg(dir.path())
+        .env("CODEMODE_MCP_CONFIG", &cfg_path)
+        .args([
+            "--code",
+            "const hits = await searchTools('outline'); return { top: hits[0]?.name, count: ALL_TOOLS.length };",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        exec_out.status.success(),
+        "exec stderr: {}",
+        String::from_utf8_lossy(&exec_out.stderr)
+    );
+    let exec_json: Value = serde_json::from_slice(&exec_out.stdout).unwrap();
+    let exec_text = exec_json["blocks"][0]["text"].as_str().unwrap();
+    let exec_payload: Value = serde_json::from_str(exec_text).unwrap();
+    assert_eq!(exec_payload["top"], "hashline__outline");
+    assert!(exec_payload["count"].as_u64().unwrap() >= 15); // 4 built-in + 11 hashline
+}
+
+#[test]
+fn e2e_p2_2_25_tool_upstream_fair_inline_budget_prompt_cache_and_discovery() {
+    let dir = TempDir::new().unwrap();
+    let self_exe = std::env::current_exe().unwrap();
+
+    let cfg_path = dir.path().join("mcp-25.json");
+    let cfg_json = json!({
+        "mcpServers": {
+            "big25": {
+                "command": self_exe.to_string_lossy(),
+                "args": ["--exact", "p2_mock_stdio_mcp_server", "--ignored", "--nocapture"],
+                "env": { "P2_MOCK_MCP_PROFILE": "large25" },
+                "timeoutMs": 5000,
+                "description": "25-tool mock server"
+            },
+            "tiny5": {
+                "command": self_exe.to_string_lossy(),
+                "args": ["--exact", "p2_mock_stdio_mcp_server", "--ignored", "--nocapture"],
+                "env": { "P2_MOCK_MCP_PROFILE": "small5" },
+                "timeoutMs": 5000,
+                "description": "5-tool mock server"
+            }
+        }
+    });
+    fs::write(&cfg_path, serde_json::to_string_pretty(&cfg_json).unwrap()).unwrap();
+
+    let mut child = Command::new(codemode_bin())
+        .args(["mcp", "--cwd"])
+        .arg(dir.path())
+        .arg("--mcp-config")
+        .arg(&cfg_path)
+        .args(["--inline-budget", "850"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+
+    // Call tools/list twice in a row and verify byte-identical Prompt-Cache stability.
+    writeln!(
+        stdin,
+        "{}",
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    reader.read_line(&mut line).unwrap();
+    let list1: Value = serde_json::from_str(line.trim()).unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let list2: Value = serde_json::from_str(line.trim()).unwrap();
+
+    let desc1 = list1["result"]["tools"][0]["description"].as_str().unwrap();
+    let desc2 = list2["result"]["tools"][0]["description"].as_str().unwrap();
+    assert_eq!(desc1, desc2, "repeated tools/list must be byte-identical");
+
+    // Fair round-robin must include representative tools from BOTH `big25` and `tiny5`,
+    // while deferring oversized `big25__needle_report_25`.
+    assert!(
+        desc1.contains("big25__"),
+        "expected big25 representative in:\n{desc1}"
+    );
+    assert!(
+        desc1.contains("tiny5__"),
+        "expected tiny5 representative in:\n{desc1}"
+    );
+    assert!(
+        !desc1.contains("big25__needle_report_25("),
+        "oversized tool #25 should be deferred under budget 850"
+    );
+    assert!(
+        desc1.contains("deferred") || desc1.contains("ALL_TOOLS"),
+        "expected deferred discovery note in:\n{desc1}"
+    );
+
+    // Run a script that discovers the deferred tool and invokes it.
+    let script = r#"
+const hits = await searchTools("needle_report", { limit: 5, namespace: "big25" });
+const nsInfo = await describeNamespace("big25");
+const deferredDoc = await describeTool("big25__needle_report_25");
+const res = await (tools as any).big25__needle_report_25({ field_00: "ok-val" });
+return {
+  totalTools: ALL_TOOLS.length,
+  topHit: hits[0]?.name,
+  nsToolCount: nsInfo?.tools.length,
+  nsInstructions: nsInfo?.instructions,
+  hasDeferredDoc: typeof deferredDoc === "string" && deferredDoc.includes("field_00"),
+  callText: res.content?.[0]?.text,
+};
+"#;
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "codemode", "arguments": { "code": script } }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let call_resp: Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(call_resp["result"]["isError"], false, "resp: {call_resp:#}");
+    let out_text = call_resp["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(out_text.contains("\"totalTools\": 34"), "got:\n{out_text}");
+    assert!(
+        out_text.contains("\"topHit\": \"big25__needle_report_25\""),
+        "got:\n{out_text}"
+    );
+    assert!(out_text.contains("\"nsToolCount\": 25"), "got:\n{out_text}");
+    assert!(
+        out_text.contains("Instructions for mock profile large25."),
+        "got:\n{out_text}"
+    );
+    assert!(
+        out_text.contains("\"hasDeferredDoc\": true"),
+        "got:\n{out_text}"
+    );
+    assert!(
+        out_text.contains("called:large25:needle_report_25:"),
+        "got:\n{out_text}"
+    );
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn e2e_p2_3_streamable_http_json_sse_session_id_env_header_and_delete() {
+    use std::io::Read as _;
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let saw_auth = Arc::new(AtomicBool::new(false));
+    let saw_session_on_call = Arc::new(AtomicBool::new(false));
+    let saw_delete = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::new(AtomicBool::new(false));
+
+    let srv_auth = Arc::clone(&saw_auth);
+    let srv_sess = Arc::clone(&saw_session_on_call);
+    let srv_del = Arc::clone(&saw_delete);
+    let srv_stop = Arc::clone(&stop_flag);
+    listener.set_nonblocking(true).unwrap();
+
+    let server_thread = std::thread::spawn(move || {
+        while !srv_stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                    let mut buf = vec![0u8; 65536];
+                    let Ok(n) = stream.read(&mut buf) else {
+                        continue;
+                    };
+                    if n == 0 {
+                        continue;
+                    }
+                    let req_text = String::from_utf8_lossy(&buf[..n]);
+                    let lower = req_text.to_ascii_lowercase();
+                    if lower.contains("authorization: bearer secret-p2-token") {
+                        srv_auth.store(true, Ordering::SeqCst);
+                    }
+                    if req_text.starts_with("DELETE ") {
+                        if lower.contains("mcp-session-id: p2-sess-42") {
+                            srv_del.store(true, Ordering::SeqCst);
+                        }
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        continue;
+                    }
+
+                    let body = req_text.split("\r\n\r\n").nth(1).unwrap_or("").trim();
+                    let Ok(rpc) = serde_json::from_str::<Value>(body) else {
+                        continue;
+                    };
+                    let method = rpc["method"].as_str().unwrap_or("");
+                    let id = rpc.get("id").cloned();
+
+                    if method == "notifications/initialized" {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        continue;
+                    }
+                    if method == "tools/call" && lower.contains("mcp-session-id: p2-sess-42") {
+                        srv_sess.store(true, Ordering::SeqCst);
+                    }
+
+                    match method {
+                        "initialize" => {
+                            let payload = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocolVersion": "2025-03-26",
+                                    "capabilities": { "tools": {} },
+                                    "serverInfo": { "name": "http-e2e", "version": "1.0" },
+                                    "instructions": "HTTP E2E server"
+                                }
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: p2-sess-42\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                        "tools/list" => {
+                            let payload = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "tools": [
+                                        {
+                                            "name": "structured_calc",
+                                            "description": "Returns structured output via JSON",
+                                            "inputSchema": {
+                                                "type": "object",
+                                                "properties": { "n": { "type": "integer" } },
+                                                "required": ["n"]
+                                            },
+                                            "outputSchema": {
+                                                "type": "object",
+                                                "properties": { "squared": { "type": "integer" } },
+                                                "required": ["squared"]
+                                            }
+                                        },
+                                        {
+                                            "name": "sse_echo",
+                                            "description": "Responds over text/event-stream SSE",
+                                            "inputSchema": {
+                                                "type": "object",
+                                                "properties": { "msg": { "type": "string" } },
+                                                "required": ["msg"]
+                                            }
+                                        },
+                                        {
+                                            "name": "soft_fail",
+                                            "description": "Returns isError: true",
+                                            "inputSchema": { "type": "object" }
+                                        }
+                                    ]
+                                }
+                            })
+                            .to_string();
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: p2-sess-42\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                payload.len(),
+                                payload
+                            );
+                            let _ = stream.write_all(resp.as_bytes());
+                        }
+                        "tools/call" => {
+                            let name = rpc["params"]["name"].as_str().unwrap_or("");
+                            let args = &rpc["params"]["arguments"];
+                            if name == "sse_echo" {
+                                let msg = args["msg"].as_str().unwrap_or("");
+                                let rpc_res = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": {
+                                        "content": [{ "type": "text", "text": format!("sse:{msg}") }],
+                                        "isError": false
+                                    }
+                                })
+                                .to_string();
+                                let sse_body = format!(
+                                    "event: message\ndata: {{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{{}}}}\n\nevent: message\ndata: {rpc_res}\n\n"
+                                );
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nMcp-Session-Id: p2-sess-42\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    sse_body.len(),
+                                    sse_body
+                                );
+                                let _ = stream.write_all(resp.as_bytes());
+                            } else {
+                                let result = match name {
+                                    "structured_calc" => {
+                                        let n = args["n"].as_i64().unwrap_or(0);
+                                        json!({
+                                            "content": [{ "type": "text", "text": format!("{}", n * n) }],
+                                            "isError": false,
+                                            "structuredContent": { "squared": n * n }
+                                        })
+                                    }
+                                    "soft_fail" => json!({
+                                        "content": [{ "type": "text", "text": "soft application error" }],
+                                        "isError": true
+                                    }),
+                                    _ => json!({ "content": [], "isError": true }),
+                                };
+                                let payload = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "result": result
+                                })
+                                .to_string();
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: p2-sess-42\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    payload.len(),
+                                    payload
+                                );
+                                let _ = stream.write_all(resp.as_bytes());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let dir = TempDir::new().unwrap();
+    let cfg_path = dir.path().join("http-mcp.json");
+    let cfg_json = json!({
+        "mcpServers": {
+            "remote": {
+                "url": format!("http://{addr}/mcp"),
+                "headers": {
+                    "Authorization": "Bearer ${TEST_P2_MCP_TOKEN}"
+                },
+                "timeoutMs": 4000
+            }
+        }
+    });
+    fs::write(&cfg_path, serde_json::to_string_pretty(&cfg_json).unwrap()).unwrap();
+
+    let out = Command::new(codemode_bin())
+        .args(["exec", "--json", "--cwd"])
+        .arg(dir.path())
+        .arg("--mcp-config")
+        .arg(&cfg_path)
+        .env("TEST_P2_MCP_TOKEN", "secret-p2-token")
+        .args([
+            "--code",
+            r#"
+const calc = await (tools as any).remote__structured_calc({ n: 7 });
+const sse = await (tools as any).remote__sse_echo({ msg: "stream-ok" });
+const fail = await (tools as any).remote__soft_fail({});
+return {
+  squared: calc.squared,
+  sseText: sse.content[0].text,
+  failIsError: fail.isError,
+  failText: fail.content[0].text,
+};
+"#,
+        ])
+        .output()
+        .unwrap();
+
+    stop_flag.store(true, Ordering::SeqCst);
+    let _ = server_thread.join();
+
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let payload: Value =
+        serde_json::from_str(parsed["blocks"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["squared"], 49);
+    assert_eq!(payload["sseText"], "sse:stream-ok");
+    assert_eq!(payload["failIsError"], true);
+    assert_eq!(payload["failText"], "soft application error");
+    assert!(
+        saw_auth.load(Ordering::SeqCst),
+        "expected expanded Authorization header"
+    );
+    assert!(
+        saw_session_on_call.load(Ordering::SeqCst),
+        "expected Mcp-Session-Id propagation on tools/call"
+    );
+    assert!(
+        saw_delete.load(Ordering::SeqCst),
+        "expected HTTP DELETE with Mcp-Session-Id on clean shutdown"
+    );
+}
+
+#[test]
+fn e2e_p2_4_nonblocking_offline_isolation_and_lazy_hot_reconnect() {
+    use std::io::Read as _;
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    // Reserve an unused port, then drop it so the server is offline when codemode boots.
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let delayed_addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let dir = TempDir::new().unwrap();
+    fs::write(dir.path().join("local.txt"), "builtin-still-works").unwrap();
+
+    let cfg_path = dir.path().join("offline-mcp.json");
+    let cfg_json = json!({
+        "mcpServers": {
+            "broken_stdio": {
+                "command": "nonexistent_codemode_p2_binary_xyz_12345",
+                "timeoutMs": 1000
+            },
+            "delayed_http": {
+                "url": format!("http://{delayed_addr}/mcp"),
+                "timeoutMs": 1000
+            }
+        }
+    });
+    fs::write(&cfg_path, serde_json::to_string_pretty(&cfg_json).unwrap()).unwrap();
+
+    let mut child = Command::new(codemode_bin())
+        .args(["mcp", "--cwd"])
+        .arg(dir.path())
+        .arg("--mcp-config")
+        .arg(&cfg_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+
+    // 1. Even with both upstreams offline, local tools.read works and offline call is catchable.
+    let call1 = r#"
+const r = await tools.read({ path: "local.txt" });
+let caught = "";
+try {
+  await (tools as any).delayed_http__hello({ who: "offline" });
+} catch (e) {
+  caught = `${(e as Error).name}: ${(e as Error).message}`;
+}
+const ns = await describeNamespace("delayed_http");
+return {
+  local: r.kind === "text" ? r.content : "",
+  caught,
+  nsOfflineNote: ns?.instructions ?? "",
+};
+"#;
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "codemode", "arguments": { "code": call1 } }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    reader.read_line(&mut line).unwrap();
+    let resp1: Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(resp1["result"]["isError"], false, "resp1: {resp1:#}");
+    let txt1 = resp1["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(txt1.contains("builtin-still-works"), "got:\n{txt1}");
+    assert!(txt1.contains("\"caught\": \"Error:"), "got:\n{txt1}");
+    assert!(txt1.contains("[offline]"), "got:\n{txt1}");
+
+    // 2. Now bring `delayed_http` online on the exact reserved port!
+    let listener = TcpListener::bind(delayed_addr).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let srv_stop = Arc::clone(&stop_flag);
+    let srv_thread = std::thread::spawn(move || {
+        while !srv_stop.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                    let mut buf = vec![0u8; 65536];
+                    let Ok(n) = stream.read(&mut buf) else {
+                        continue;
+                    };
+                    if n == 0 {
+                        continue;
+                    }
+                    let req_text = String::from_utf8_lossy(&buf[..n]);
+                    if req_text.starts_with("DELETE ") {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        continue;
+                    }
+                    let body = req_text.split("\r\n\r\n").nth(1).unwrap_or("").trim();
+                    let Ok(rpc) = serde_json::from_str::<Value>(body) else {
+                        continue;
+                    };
+                    let method = rpc["method"].as_str().unwrap_or("");
+                    let id = rpc.get("id").cloned();
+                    if method == "notifications/initialized" {
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        );
+                        continue;
+                    }
+                    let resp_json = match method {
+                        "initialize" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-03-26",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "delayed", "version": "1.0" }
+                            }
+                        }),
+                        "tools/list" => json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "tools": [{
+                                    "name": "hello",
+                                    "description": "Greets caller",
+                                    "inputSchema": {
+                                        "type": "object",
+                                        "properties": { "who": { "type": "string" } }
+                                    }
+                                }]
+                            }
+                        }),
+                        "tools/call" => {
+                            let who = rpc["params"]["arguments"]["who"]
+                                .as_str()
+                                .unwrap_or("world");
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{ "type": "text", "text": format!("hello:{who}") }],
+                                    "isError": false
+                                }
+                            })
+                        }
+                        _ => json!({ "jsonrpc": "2.0", "id": id, "result": {} }),
+                    }
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: late-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_json.len(),
+                        resp_json
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // 3. Subsequent call lazily reconnects and succeeds!
+    writeln!(
+        stdin,
+        "{}",
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "codemode",
+                "arguments": {
+                    "code": "const res = await (tools as any).delayed_http__hello({ who: 'hot-reconnect' }); return res.content[0].text;"
+                }
+            }
+        })
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    let resp2: Value = serde_json::from_str(line.trim()).unwrap();
+    assert_eq!(resp2["result"]["isError"], false, "resp2: {resp2:#}");
+    let txt2 = resp2["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(txt2.contains("hello:hot-reconnect"), "got:\n{txt2}");
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+    stop_flag.store(true, Ordering::SeqCst);
+    let _ = srv_thread.join();
+}
+
+#[test]
+fn e2e_p2_5_pure_mcp_mode_allowlist_pruning_and_proxy_guidance() {
+    let dir = TempDir::new().unwrap();
+    let self_exe = std::env::current_exe().unwrap();
+
+    let cfg_path = dir.path().join("pure-mcp.json");
+    let cfg_json = json!({
+        "mcpServers": {
+            "big25": {
+                "command": self_exe.to_string_lossy(),
+                "args": ["--exact", "p2_mock_stdio_mcp_server", "--ignored", "--nocapture"],
+                "env": { "P2_MOCK_MCP_PROFILE": "large25" },
+                "timeoutMs": 5000
+            },
+            "tiny5": {
+                "command": self_exe.to_string_lossy(),
+                "args": ["--exact", "p2_mock_stdio_mcp_server", "--ignored", "--nocapture"],
+                "env": { "P2_MOCK_MCP_PROFILE": "small5" },
+                "timeoutMs": 5000
+            }
+        }
+    });
+    fs::write(&cfg_path, serde_json::to_string_pretty(&cfg_json).unwrap()).unwrap();
+
+    let out = Command::new(codemode_bin())
+        .args(["exec", "--json", "--cwd"])
+        .arg(dir.path())
+        .arg("--mcp-config")
+        .arg(&cfg_path)
+        .args([
+            "--no-builtin-tools",
+            "--allow-tools",
+            "big25__needle_report_25,tiny5__*",
+            "--code",
+            r#"
+const builtinNs = await describeNamespace("builtin");
+let readErr = "";
+try {
+  await (tools as any).read({ path: "x" });
+} catch (e) {
+  readErr = `${(e as Error).name}: ${(e as Error).message}`;
+}
+let missingErr = "";
+try {
+  await (tools as any).nonexistent_xyz({});
+} catch (e) {
+  missingErr = `${(e as Error).name}: ${(e as Error).message}`;
+}
+const allowedRes = await (tools as any).tiny5__mini_01({ val: "ok" });
+return {
+  builtinIsUndef: builtinNs === undefined,
+  allNames: ALL_TOOLS.map((t) => t.name),
+  readErr,
+  missingErr,
+  allowedText: allowedRes.content[0].text,
+};
+"#,
+        ])
+        .output()
+        .unwrap();
+
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let payload: Value =
+        serde_json::from_str(parsed["blocks"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(payload["builtinIsUndef"], true);
+    let names: Vec<String> = payload["allNames"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "big25__needle_report_25",
+            "tiny5__mini_01",
+            "tiny5__mini_02",
+            "tiny5__mini_03",
+            "tiny5__mini_04",
+            "tiny5__mini_05",
+        ]
+    );
+    let read_err = payload["readErr"].as_str().unwrap();
+    assert!(
+        read_err.contains("TypeError")
+            && read_err.contains("ALL_TOOLS")
+            && read_err.contains("searchTools"),
+        "got: {read_err}"
+    );
+    let missing_err = payload["missingErr"].as_str().unwrap();
+    assert!(
+        missing_err.contains("TypeError")
+            && missing_err.contains("ALL_TOOLS")
+            && missing_err.contains("searchTools"),
+        "got: {missing_err}"
+    );
+    assert!(
+        payload["allowedText"]
+            .as_str()
+            .unwrap()
+            .contains("called:small5:mini_01:")
+    );
 }
