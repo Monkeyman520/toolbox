@@ -17,6 +17,7 @@ pub struct ReadRequest {
     pub path: String,
     pub offset: Option<String>,
     pub limit: Option<usize>,
+    pub anchors: Option<bool>,
 }
 
 pub fn execute_read(engine: &HashlineEngine, req: &ReadRequest) -> HashlineResult<ToolOutput> {
@@ -52,13 +53,14 @@ pub fn execute_read(engine: &HashlineEngine, req: &ReadRequest) -> HashlineResul
             ))
         }
         LoadedFile::Text(tf) => {
-            let outline_enabled = engine
+            let (outline_enabled, default_anchors) = engine
                 .config
                 .lock()
-                .map(|c| c.outline_enabled)
-                .unwrap_or(true);
+                .map(|c| (c.outline_enabled, c.default_anchors))
+                .unwrap_or((true, true));
+            let with_anchors = req.anchors.unwrap_or(default_anchors);
 
-            let (anchors, reclaimed) = {
+            let (anchors, reclaimed) = if with_anchors {
                 let store = engine
                     .store
                     .lock()
@@ -67,6 +69,8 @@ pub fn execute_read(engine: &HashlineEngine, req: &ReadRequest) -> HashlineResul
                     HashlineError::new(ErrorCode::Registry, "Registry lock poisoned")
                 })?;
                 reg.ensure_file_anchors(&store, &resolved, &tf.lines, tf.fingerprint.content_hash)?
+            } else {
+                (Vec::new(), Vec::new())
             };
 
             let start_idx = resolve_read_offset(engine, &resolved, req.offset.as_deref())?;
@@ -105,6 +109,7 @@ pub fn execute_read(engine: &HashlineEngine, req: &ReadRequest) -> HashlineResul
                 let structured = json!({
                     "kind": "read",
                     "path": display,
+                    "anchors": with_anchors,
                     "text": "",
                     "lines": Vec::<AnchorRow>::new(),
                     "totalLines": total_lines,
@@ -131,9 +136,12 @@ pub fn execute_read(engine: &HashlineEngine, req: &ReadRequest) -> HashlineResul
             let end_bound = (start_idx + max_lines).min(total_lines);
             let mut idx = start_idx;
             while idx < end_bound {
-                let anchor = &anchors[idx];
                 let raw_line = &tf.lines[idx];
-                let candidate = format_anchor_row(anchor, raw_line);
+                let anchor_opt = with_anchors.then(|| anchors[idx].as_str());
+                let candidate = match anchor_opt {
+                    Some(anchor) => format_anchor_row(anchor, raw_line),
+                    None => raw_line.clone(),
+                };
                 let (shown_text, rendered) = if candidate.len() > MAX_READ_BYTES {
                     blocked_by_long_line = true;
                     let marker = format!(
@@ -143,7 +151,10 @@ pub fn execute_read(engine: &HashlineEngine, req: &ReadRequest) -> HashlineResul
                         idx + 1,
                         display
                     );
-                    let r = format_anchor_row(anchor, &marker);
+                    let r = match anchor_opt {
+                        Some(anchor) => format_anchor_row(anchor, &marker),
+                        None => marker.clone(),
+                    };
                     (marker, r)
                 } else {
                     (raw_line.clone(), candidate)
@@ -157,11 +168,13 @@ pub fn execute_read(engine: &HashlineEngine, req: &ReadRequest) -> HashlineResul
                 bytes_used += rendered.len() + 1;
                 rendered_lines.push(rendered.clone());
                 raw_window_lines.push(raw_line.clone());
-                served_indices.push(idx);
+                if with_anchors {
+                    served_indices.push(idx);
+                }
                 rows.push(AnchorRow {
                     line: idx + 1,
                     text: shown_text,
-                    anchor: anchor.clone(),
+                    anchor: anchor_opt.unwrap_or_default().to_string(),
                     rendered,
                 });
                 idx += 1;
@@ -171,7 +184,7 @@ pub fn execute_read(engine: &HashlineEngine, req: &ReadRequest) -> HashlineResul
                 truncated = true;
             }
 
-            {
+            if with_anchors && !served_indices.is_empty() {
                 let mut reg = engine.registry.lock().map_err(|_| {
                     HashlineError::new(ErrorCode::Registry, "Registry lock poisoned")
                 })?;
@@ -179,7 +192,11 @@ pub fn execute_read(engine: &HashlineEngine, req: &ReadRequest) -> HashlineResul
             }
 
             let next_offset = if idx < total_lines {
-                Some(anchors[idx].clone())
+                Some(if with_anchors {
+                    anchors[idx].clone()
+                } else {
+                    (idx + 1).to_string()
+                })
             } else {
                 None
             };
@@ -225,6 +242,7 @@ pub fn execute_read(engine: &HashlineEngine, req: &ReadRequest) -> HashlineResul
             let structured = json!({
                 "kind": "read",
                 "path": display,
+                "anchors": with_anchors,
                 "text": raw_text,
                 "lines": rows,
                 "totalLines": total_lines,
@@ -327,6 +345,7 @@ mod tests {
                 path: "multi.txt".into(),
                 offset: Some("10".into()),
                 limit: None,
+                anchors: None,
             },
         )
         .unwrap();
@@ -354,6 +373,7 @@ mod tests {
                 path: "single.txt".into(),
                 offset: Some("2".into()),
                 limit: None,
+                anchors: None,
             },
         )
         .unwrap();
@@ -372,6 +392,7 @@ mod tests {
                 path: "multi.txt".into(),
                 offset: Some("0".into()),
                 limit: None,
+                anchors: None,
             },
         )
         .unwrap_err();
@@ -383,6 +404,7 @@ mod tests {
                 path: "multi.txt".into(),
                 offset: Some("not-an-anchor".into()),
                 limit: None,
+                anchors: None,
             },
         )
         .unwrap_err();
@@ -394,9 +416,142 @@ mod tests {
                 path: "multi.txt".into(),
                 offset: Some("zzzzz".into()),
                 limit: None,
+                anchors: None,
             },
         )
         .unwrap_err();
         assert_eq!(stale.code, ErrorCode::StaleAnchor);
+    }
+
+    #[test]
+    fn unanchored_read_skips_allocations_paginates_by_line_and_honors_precedence() {
+        let ws = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        let mut content = String::new();
+        for i in 1..=25 {
+            content.push_str(&format!("line-{i}\n"));
+        }
+        fs::write(ws.path().join("big.txt"), &content).unwrap();
+        fs::write(
+            ws.path().join("long.txt"),
+            format!("{}\n", "x".repeat(60_000)),
+        )
+        .unwrap();
+        let eng = test_engine(&ws, &state);
+
+        // 1. Default config (defaultAnchors=true) overridden by per-call anchors=false.
+        let p1 = execute_read(
+            &eng,
+            &ReadRequest {
+                path: "big.txt".into(),
+                offset: None,
+                limit: Some(10),
+                anchors: Some(false),
+            },
+        )
+        .unwrap();
+        assert_eq!(p1.structured_content["anchors"], false);
+        assert_eq!(p1.structured_content["nextOffset"], "11");
+        assert_eq!(p1.structured_content["truncated"], true);
+        let ContentBlock::Text { text: p1_text } = &p1.content[0] else {
+            panic!("expected text block");
+        };
+        assert!(
+            !p1_text.contains('│'),
+            "unexpected anchor prefix:\n{p1_text}"
+        );
+        assert!(p1_text.starts_with("line-1\nline-2\n"));
+        assert!(p1_text.contains("Use offset=11 to continue."));
+
+        // Page 2 using returned numeric nextOffset.
+        let p2 = execute_read(
+            &eng,
+            &ReadRequest {
+                path: "big.txt".into(),
+                offset: Some("11".into()),
+                limit: Some(10),
+                anchors: Some(false),
+            },
+        )
+        .unwrap();
+        let ContentBlock::Text { text: p2_text } = &p2.content[0] else {
+            panic!("expected text block");
+        };
+        assert!(!p2_text.contains('│'));
+        assert!(p2_text.starts_with("line-11\nline-12\n"));
+        assert_eq!(p2.structured_content["nextOffset"], "21");
+
+        // Zero anchors should have been allocated in session registry!
+        {
+            let reg = eng.registry.lock().unwrap();
+            assert!(reg.resolve_anchor("aaaaa").is_none());
+            assert_eq!(reg.allocated_count(), 0);
+        }
+
+        // Long-line >50KB marker in unanchored mode has no anchor prefix.
+        let long_out = execute_read(
+            &eng,
+            &ReadRequest {
+                path: "long.txt".into(),
+                offset: None,
+                limit: None,
+                anchors: Some(false),
+            },
+        )
+        .unwrap();
+        assert_eq!(long_out.structured_content["blockedByLongLine"], true);
+        let ContentBlock::Text { text: long_text } = &long_out.content[0] else {
+            panic!("expected text block");
+        };
+        assert!(!long_text.contains('│'));
+        assert!(long_text.starts_with("[Line 1 is "));
+
+        // Out-of-range offset in unanchored mode preserves friendly notice and anchors=false.
+        let oor = execute_read(
+            &eng,
+            &ReadRequest {
+                path: "big.txt".into(),
+                offset: Some("99".into()),
+                limit: None,
+                anchors: Some(false),
+            },
+        )
+        .unwrap();
+        assert_eq!(oor.structured_content["anchors"], false);
+        assert_eq!(eng.registry.lock().unwrap().allocated_count(), 0);
+
+        // 2. Persistent config defaultAnchors=false governs omitted anchors,
+        //    while explicit anchors=true overrides it and allocates live anchors.
+        eng.update_config_kv(&["defaultAnchors=false".into()], false)
+            .unwrap();
+        let cfg_off = execute_read(
+            &eng,
+            &ReadRequest {
+                path: "big.txt".into(),
+                offset: None,
+                limit: Some(3),
+                anchors: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(cfg_off.structured_content["anchors"], false);
+        assert_eq!(eng.registry.lock().unwrap().allocated_count(), 0);
+
+        let override_on = execute_read(
+            &eng,
+            &ReadRequest {
+                path: "big.txt".into(),
+                offset: None,
+                limit: Some(3),
+                anchors: Some(true),
+            },
+        )
+        .unwrap();
+        assert_eq!(override_on.structured_content["anchors"], true);
+        let ContentBlock::Text { text: on_text } = &override_on.content[0] else {
+            panic!("expected text block");
+        };
+        assert!(on_text.contains('│'));
+        assert!(eng.registry.lock().unwrap().allocated_count() > 0);
     }
 }

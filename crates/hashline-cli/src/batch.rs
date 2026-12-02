@@ -946,6 +946,7 @@ mod tests {
                 path: path.into(),
                 offset: None,
                 limit: None,
+                anchors: None,
             },
         )
         .unwrap();

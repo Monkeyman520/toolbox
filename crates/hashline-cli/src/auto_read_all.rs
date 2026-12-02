@@ -318,6 +318,7 @@ pub fn build_auto_read_all_injection(engine: &HashlineEngine) -> HashlineResult<
                     AUTO_READ_OUTLINE_DEPTH,
                     MAX_OUTLINE_ROWS,
                     total_budget.saturating_sub(used_bytes).max(4096),
+                    true,
                 ) {
                     Ok(item) => {
                         let len = item.rendered.len();
@@ -551,4 +552,39 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, crate::error::ErrorCode::Config);
     }
+
+    #[test]
+    fn auto_read_all_stays_anchored_when_default_anchors_is_false() {
+        let ws = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        fs::create_dir(ws.path().join(".git")).unwrap();
+        fs::write(
+            ws.path().join("lib.rs"),
+            "pub fn keep_anchored() -> usize {\n    42\n}\n",
+        )
+        .unwrap();
+
+        let eng = HashlineEngine::open(
+            Some(ws.path().to_path_buf()),
+            Some(ws.path().to_path_buf()),
+            true,
+            Some(state.path()),
+            "auto-read-anchors",
+        )
+        .unwrap();
+        eng.update_config_kv(
+            &["defaultAnchors=false".into(), "autoReadAll=outline".into()],
+            false,
+        )
+        .unwrap();
+
+        let out = build_auto_read_all_injection(&eng).unwrap().unwrap();
+        assert!(out.contains("auto-read-all (outline)"));
+        assert!(
+            out.contains('│'),
+            "expected anchored outline rows, got:\n{out}"
+        );
+        assert!(eng.registry.lock().unwrap().allocated_count() > 0);
+    }
+
 }

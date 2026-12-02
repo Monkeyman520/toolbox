@@ -341,13 +341,14 @@ fn handle_tools_list(server: &McpServer, id: Value) -> Value {
 
     tools.push(json!({
         "name": "read",
-        "description": "Read a text file with 5-character lowercase anchors (`anchor│content`) or return a supported image attachment. `offset` accepts a 1-based line number or a served anchor.",
+        "description": "Read a text file with 5-character lowercase anchors (`anchor│content`) or return a supported image attachment. `offset` accepts a 1-based line number or a served anchor. Pass `anchors: false` for clean unanchored read-only text without consuming anchor quota.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "path": { "type": "string", "description": "File path (relative or absolute)." },
                 "offset": { "oneOf": [{ "type": "integer", "minimum": 1 }, { "type": "string" }], "description": "1-based line number or served 5-char anchor to start from." },
-                "limit": { "type": "integer", "minimum": 1, "maximum": 2000, "description": "Maximum number of lines to return." }
+                "limit": { "type": "integer", "minimum": 1, "maximum": 2000, "description": "Maximum number of lines to return." },
+                "anchors": { "type": "boolean", "description": "Emit 5-char anchors (overrides config `defaultAnchors`, default true). Pass false for clean unanchored read-only text." }
             },
             "required": ["path"],
             "additionalProperties": false
@@ -357,12 +358,13 @@ fn handle_tools_list(server: &McpServer, id: Value) -> Value {
     if cfg.outline_enabled {
         tools.push(json!({
             "name": "outline",
-            "description": "Return a tree-sitter structural outline of a file, directory, or glob with directly editable declaration anchors (`anchor│content`) and `[limit N]` spans.",
+            "description": "Return a structural outline of a file, directory, or glob with directly editable declaration anchors (`anchor│content`) and `[limit N]` spans. Pass `anchors: false` for `<line>: <content>` read-only navigation without consuming anchor quota.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "File, directory, or glob (e.g. `src/**/*.ts`)." },
-                    "depth": { "type": "integer", "minimum": 0, "maximum": 10, "description": "Nesting depth (default 2)." }
+                    "depth": { "type": "integer", "minimum": 0, "maximum": 10, "description": "Nesting depth (default 2)." },
+                    "anchors": { "type": "boolean", "description": "Emit 5-char anchors (overrides config `defaultAnchors`, default true). Pass false for `<line>: <content>` read-only navigation." }
                 },
                 "required": ["path"],
                 "additionalProperties": false
@@ -624,6 +626,17 @@ fn opt_str(args: &Value, key: &str) -> Option<String> {
     args.get(key).and_then(Value::as_str).map(String::from)
 }
 
+fn parse_opt_bool(args: &Value, key: &str) -> Result<Option<bool>, HashlineError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(HashlineError::new(
+            ErrorCode::BadShape,
+            format!("`{key}` must be a boolean."),
+        )),
+    }
+}
+
 fn parse_read_args(args: &Value) -> Result<ReadRequest, HashlineError> {
     let path = req_str(args, "path")?;
     let offset = match args.get("offset") {
@@ -641,10 +654,12 @@ fn parse_read_args(args: &Value) -> Result<ReadRequest, HashlineError> {
         .get("limit")
         .and_then(Value::as_u64)
         .map(|n| n as usize);
+    let anchors = parse_opt_bool(args, "anchors")?;
     Ok(ReadRequest {
         path,
         offset,
         limit,
+        anchors,
     })
 }
 
@@ -655,7 +670,12 @@ fn parse_outline_args(args: &Value) -> Result<OutlineRequest, HashlineError> {
         .and_then(Value::as_u64)
         .map(|n| n as usize)
         .unwrap_or(2);
-    Ok(OutlineRequest { path, depth })
+    let anchors = parse_opt_bool(args, "anchors")?;
+    Ok(OutlineRequest {
+        path,
+        depth,
+        anchors,
+    })
 }
 
 fn parse_replace_args(
@@ -1174,5 +1194,143 @@ mod tests {
         // Unknown requestId is ignored cleanly.
         handle_cancelled_notification(&srv, &in_flight, &json!({"requestId": 999}));
         assert!(!flag_str.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn mcp_read_and_outline_anchors_schema_validation_and_precedence() {
+        let ws = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        fs::write(
+            ws.path().join("demo.rs"),
+            "pub fn alpha() {}\npub fn beta() {}\n",
+        )
+        .unwrap();
+        let srv = test_server(&ws, &state);
+
+        let list =
+            handle_raw_message(&srv, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).unwrap();
+        let tools = list["result"]["tools"].as_array().unwrap();
+        let read_schema = tools.iter().find(|t| t["name"] == "read").unwrap();
+        let outline_schema = tools.iter().find(|t| t["name"] == "outline").unwrap();
+        assert_eq!(
+            read_schema["inputSchema"]["properties"]["anchors"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            outline_schema["inputSchema"]["properties"]["anchors"]["type"],
+            "boolean"
+        );
+
+        // Invalid non-boolean `anchors` returns E_BAD_SHAPE.
+        let bad_read = handle_raw_message(
+            &srv,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "read",
+                    "arguments": { "path": "demo.rs", "anchors": "false" }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(bad_read["result"]["isError"], true);
+        assert_eq!(
+            bad_read["result"]["structuredContent"]["error"]["code"],
+            "E_BAD_SHAPE"
+        );
+
+        let bad_outline = handle_raw_message(
+            &srv,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "outline",
+                    "arguments": { "path": "demo.rs", "anchors": 0 }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(bad_outline["result"]["isError"], true);
+        assert_eq!(
+            bad_outline["result"]["structuredContent"]["error"]["code"],
+            "E_BAD_SHAPE"
+        );
+
+        // Valid anchors=false on read & outline emits unanchored output and allocates zero anchors.
+        let un_read = handle_raw_message(
+            &srv,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "read",
+                    "arguments": { "path": "demo.rs", "anchors": false }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(un_read["result"]["isError"], false);
+        assert_eq!(un_read["result"]["structuredContent"]["anchors"], false);
+        assert!(
+            !un_read["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains('│')
+        );
+
+        let un_outline = handle_raw_message(
+            &srv,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "outline",
+                    "arguments": { "path": "demo.rs", "anchors": false }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(un_outline["result"]["isError"], false);
+        assert_eq!(un_outline["result"]["structuredContent"]["anchors"], false);
+        let otext = un_outline["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(otext.contains("1: pub fn alpha() {}"));
+        assert!(!otext.contains('│'));
+
+        // Config defaultAnchors=false overridden by per-call anchors=true.
+        srv.engine
+            .update_config_kv(&["defaultAnchors=false".into()], false)
+            .unwrap();
+        let on_read = handle_raw_message(
+            &srv,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "tools/call",
+                "params": {
+                    "name": "read",
+                    "arguments": { "path": "demo.rs", "anchors": true }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(on_read["result"]["isError"], false);
+        assert_eq!(on_read["result"]["structuredContent"]["anchors"], true);
+        assert!(
+            on_read["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains('│')
+        );
     }
 }

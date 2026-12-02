@@ -84,6 +84,28 @@ pub struct ReadArgs {
     pub offset: Option<String>,
     #[arg(long)]
     pub limit: Option<usize>,
+    /// Emit 5-char anchors (overrides config `defaultAnchors`; accepts optional `=true|false`).
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true,
+        conflicts_with = "no_anchors"
+    )]
+    pub anchors: Option<bool>,
+    /// Omit 5-char anchors and skip anchor allocation (overrides config `defaultAnchors`).
+    #[arg(long = "no-anchors", conflicts_with = "anchors")]
+    pub no_anchors: bool,
+}
+
+impl ReadArgs {
+    pub fn effective_anchors_override(&self) -> Option<bool> {
+        if self.no_anchors {
+            Some(false)
+        } else {
+            self.anchors
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -91,6 +113,28 @@ pub struct OutlineArgs {
     pub path: String,
     #[arg(long, default_value_t = 2)]
     pub depth: usize,
+    /// Emit 5-char anchors (overrides config `defaultAnchors`; accepts optional `=true|false`).
+    #[arg(
+        long,
+        num_args = 0..=1,
+        default_missing_value = "true",
+        require_equals = true,
+        conflicts_with = "no_anchors"
+    )]
+    pub anchors: Option<bool>,
+    /// Omit 5-char anchors and emit `<line>: <content>` rows without allocating anchors (overrides config `defaultAnchors`).
+    #[arg(long = "no-anchors", conflicts_with = "anchors")]
+    pub no_anchors: bool,
+}
+
+impl OutlineArgs {
+    pub fn effective_anchors_override(&self) -> Option<bool> {
+        if self.no_anchors {
+            Some(false)
+        } else {
+            self.anchors
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -303,4 +347,72 @@ pub struct PrintConfigArgs {
     pub host: PrintHostTarget,
     #[arg(long)]
     pub binary: Option<PathBuf>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_and_outline_anchors_flags_cover_omit_true_false_and_conflict() {
+        let omit = Cli::try_parse_from(["hashline", "read", "foo.rs"]).unwrap();
+        let Command::Read(r) = omit.command else {
+            panic!("expected read");
+        };
+        assert_eq!(r.path, "foo.rs");
+        assert_eq!(r.effective_anchors_override(), None);
+
+        let no_before =
+            Cli::try_parse_from(["hashline", "read", "--no-anchors", "foo.rs"]).unwrap();
+        let Command::Read(r) = no_before.command else {
+            panic!("expected read");
+        };
+        assert_eq!(r.path, "foo.rs");
+        assert_eq!(r.effective_anchors_override(), Some(false));
+
+        let no_after = Cli::try_parse_from(["hashline", "read", "foo.rs", "--no-anchors"]).unwrap();
+        let Command::Read(r) = no_after.command else {
+            panic!("expected read");
+        };
+        assert_eq!(r.effective_anchors_override(), Some(false));
+
+        let bare_before = Cli::try_parse_from(["hashline", "read", "--anchors", "foo.rs"]).unwrap();
+        let Command::Read(r) = bare_before.command else {
+            panic!("expected read");
+        };
+        assert_eq!(r.path, "foo.rs");
+        assert_eq!(r.effective_anchors_override(), Some(true));
+
+        let eq_false =
+            Cli::try_parse_from(["hashline", "read", "--anchors=false", "foo.rs"]).unwrap();
+        let Command::Read(r) = eq_false.command else {
+            panic!("expected read");
+        };
+        assert_eq!(r.effective_anchors_override(), Some(false));
+
+        let eq_true =
+            Cli::try_parse_from(["hashline", "outline", "--anchors=true", "src"]).unwrap();
+        let Command::Outline(o) = eq_true.command else {
+            panic!("expected outline");
+        };
+        assert_eq!(o.path, "src");
+        assert_eq!(o.effective_anchors_override(), Some(true));
+
+        let outline_no =
+            Cli::try_parse_from(["hashline", "outline", "--no-anchors", "src"]).unwrap();
+        let Command::Outline(o) = outline_no.command else {
+            panic!("expected outline");
+        };
+        assert_eq!(o.effective_anchors_override(), Some(false));
+
+        // Conflicting flags must fail cleanly.
+        assert!(
+            Cli::try_parse_from(["hashline", "read", "--anchors", "--no-anchors", "foo.rs"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["hashline", "outline", "--anchors", "--no-anchors", "src"])
+                .is_err()
+        );
+    }
 }

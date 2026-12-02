@@ -25,6 +25,7 @@ const FALLBACK_TAIL_LINES: usize = 6;
 pub struct OutlineRequest {
     pub path: String,
     pub depth: usize,
+    pub anchors: Option<bool>,
 }
 
 #[derive(Debug, Clone)]
@@ -127,6 +128,13 @@ pub fn execute_outline(
     req: &OutlineRequest,
 ) -> HashlineResult<ToolOutput> {
     let depth = req.depth.min(10);
+    let with_anchors = req.anchors.unwrap_or_else(|| {
+        engine
+            .config
+            .lock()
+            .map(|c| c.default_anchors)
+            .unwrap_or(true)
+    });
     let raw_path = req.path.trim();
     if raw_path.is_empty() {
         return Err(HashlineError::new(
@@ -145,6 +153,7 @@ pub fn execute_outline(
                 depth,
                 MAX_OUTLINE_ROWS,
                 MAX_OUTLINE_BYTES,
+                with_anchors,
             )?;
             let mut full_text = item.rendered.clone();
             if !item.notices.is_empty() {
@@ -154,6 +163,7 @@ pub fn execute_outline(
             let structured = json!({
                 "kind": "outline",
                 "path": item.display_path,
+                "anchors": with_anchors,
                 "language": item.language_label,
                 "text": item.rendered,
                 "totalLines": item.total_lines,
@@ -171,7 +181,7 @@ pub fn execute_outline(
             return Ok(ToolOutput::ok_text(full_text, structured));
         }
         if literal_candidate.is_dir() {
-            return outline_many(engine, &literal_candidate, None, depth);
+            return outline_many(engine, &literal_candidate, None, depth, with_anchors);
         }
     }
 
@@ -188,7 +198,7 @@ pub fn execute_outline(
                 engine.host.cwd.clone()
             }
         };
-        return outline_many(engine, &search_dir, Some(&gm), depth);
+        return outline_many(engine, &search_dir, Some(&gm), depth, with_anchors);
     }
 
     Err(HashlineError::new(
@@ -202,6 +212,7 @@ fn outline_many(
     base_dir: &Path,
     glob: Option<&GlobMatcher>,
     depth: usize,
+    with_anchors: bool,
 ) -> HashlineResult<ToolOutput> {
     let custom_ignores = engine
         .config
@@ -296,7 +307,14 @@ fn outline_many(
             .max(1024)
             .min(remaining_bytes);
 
-        match outline_single_file(engine, file_path, depth, fair_rows, fair_bytes) {
+        match outline_single_file(
+            engine,
+            file_path,
+            depth,
+            fair_rows,
+            fair_bytes,
+            with_anchors,
+        ) {
             Ok(item) => {
                 scanned_source_lines += item.total_lines;
                 total_lines_sum += item.total_lines;
@@ -353,6 +371,7 @@ fn outline_many(
     let structured = json!({
         "kind": "outline",
         "path": engine.host.display_path(base_dir),
+        "anchors": with_anchors,
         "text": body,
         "totalLines": total_lines_sum,
         "depth": depth,
@@ -375,11 +394,12 @@ pub fn outline_single_file(
     depth: usize,
     max_rows: usize,
     max_bytes: usize,
+    with_anchors: bool,
 ) -> HashlineResult<SingleFileOutline> {
     let tf = load_text_file(path)?;
     let display = engine.host.display_path(path);
 
-    let (anchors, reclaimed) = {
+    let (anchors, reclaimed) = if with_anchors {
         let store = engine
             .store
             .lock()
@@ -389,7 +409,10 @@ pub fn outline_single_file(
             .lock()
             .map_err(|_| HashlineError::new(ErrorCode::Registry, "Registry lock poisoned"))?;
         reg.ensure_file_anchors(&store, path, &tf.lines, tf.fingerprint.content_hash)?
+    } else {
+        (Vec::new(), Vec::new())
     };
+    let anchor_slice = with_anchors.then_some(anchors.as_slice());
 
     let lang = detect_language(path);
     let lang_label = lang.map(|l| l.label()).unwrap_or("Text").to_string();
@@ -479,7 +502,8 @@ pub fn outline_single_file(
                 complete = false;
                 break;
             }
-            let (row_str, served) = render_outline_row(idx, &anchors[idx], &tf.lines[idx]);
+            let (row_str, served) =
+                render_outline_row(idx, anchor_slice.map(|a| a[idx].as_str()), &tf.lines[idx]);
             if rows_rendered > 0 && used_bytes + row_str.len() + 1 > max_bytes {
                 truncated = true;
                 complete = false;
@@ -489,7 +513,9 @@ pub fn outline_single_file(
             rows_rendered += 1;
             out_lines.push(row_str);
             if let Some(ar) = served {
-                served_indices.push(idx);
+                if with_anchors {
+                    served_indices.push(idx);
+                }
                 served_rows.push(ar);
             } else {
                 complete = false;
@@ -502,7 +528,7 @@ pub fn outline_single_file(
             cur_depth: usize,
             max_depth: usize,
             tf: &TextFile,
-            anchors: &[String],
+            anchors: Option<&[String]>,
             max_rows: usize,
             max_bytes: usize,
             out_lines: &mut Vec<String>,
@@ -524,7 +550,7 @@ pub fn outline_single_file(
                 }
                 let (row_str, served) = render_outline_row(
                     sym.start_line,
-                    &anchors[sym.start_line],
+                    anchors.map(|a| a[sym.start_line].as_str()),
                     &tf.lines[sym.start_line],
                 );
                 if *rows_rendered > 0 && *used_bytes + row_str.len() + 1 > max_bytes {
@@ -536,7 +562,9 @@ pub fn outline_single_file(
                 *rows_rendered += 1;
                 out_lines.push(row_str);
                 if let Some(ar) = served {
-                    served_indices.push(sym.start_line);
+                    if anchors.is_some() {
+                        served_indices.push(sym.start_line);
+                    }
                     served_rows.push(ar);
                 } else {
                     *complete = false;
@@ -585,7 +613,7 @@ pub fn outline_single_file(
             0,
             depth,
             &tf,
-            &anchors,
+            anchor_slice,
             max_rows,
             max_bytes,
             &mut out_lines,
@@ -598,7 +626,7 @@ pub fn outline_single_file(
         );
     }
 
-    if !served_indices.is_empty() {
+    if with_anchors && !served_indices.is_empty() {
         let mut reg = engine
             .registry
             .lock()
@@ -620,23 +648,28 @@ pub fn outline_single_file(
     })
 }
 
-fn render_outline_row(idx: usize, anchor: &str, line: &str) -> (String, Option<AnchorRow>) {
+fn render_outline_row(idx: usize, anchor: Option<&str>, line: &str) -> (String, Option<AnchorRow>) {
     if line.chars().count() > MAX_OUTLINE_LINE_CHARS {
         let clipped: String = line.chars().take(MAX_OUTLINE_LINE_CHARS).collect();
-        let rendered = format_anchor_row(
-            anchor,
-            &format!("{clipped}... [clipped; read before editing]"),
-        );
+        let rendered = match anchor {
+            Some(a) => {
+                format_anchor_row(a, &format!("{clipped}... [clipped; read before editing]"))
+            }
+            None => format!("{}: {clipped}... [clipped]", idx + 1),
+        };
         // Clipped rows are NOT served for editing (per upstream spec).
         (rendered, None)
     } else {
-        let rendered = format_anchor_row(anchor, line);
+        let rendered = match anchor {
+            Some(a) => format_anchor_row(a, line),
+            None => format!("{}: {line}", idx + 1),
+        };
         (
             rendered.clone(),
             Some(AnchorRow {
                 line: idx + 1,
                 text: line.to_string(),
-                anchor: anchor.to_string(),
+                anchor: anchor.unwrap_or_default().to_string(),
                 rendered,
             }),
         )
@@ -919,6 +952,7 @@ mod tests {
             &OutlineRequest {
                 path: "lib.rs".into(),
                 depth: 2,
+                anchors: None,
             },
         )
         .unwrap();
@@ -971,6 +1005,7 @@ mod tests {
             &OutlineRequest {
                 path: "app/[id].ts".into(),
                 depth: 2,
+                anchors: None,
             },
         )
         .unwrap();
@@ -981,6 +1016,7 @@ mod tests {
             &OutlineRequest {
                 path: "notes.xyz".into(),
                 depth: 2,
+                anchors: None,
             },
         )
         .unwrap();
@@ -992,4 +1028,132 @@ mod tests {
                 .any(|n| n.as_str().unwrap().contains("unsupported language"))
         );
     }
+
+    #[test]
+    fn unanchored_outline_uses_line_numbers_skips_allocations_and_honors_precedence() {
+        let ws = TempDir::new().unwrap();
+        let state = TempDir::new().unwrap();
+        fs::write(
+            ws.path().join("demo.rs"),
+            "pub struct Alpha {\n    pub x: i32,\n}\n\nimpl Alpha {\n    pub fn run(&self) -> i32 {\n        self.x\n    }\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.path().join("long.rs"),
+            format!("pub fn {}() {{}}\n", "a".repeat(260)),
+        )
+        .unwrap();
+        fs::write(ws.path().join("plain.xyz"), "hello\nworld\n").unwrap();
+
+        let eng = HashlineEngine::open(
+            Some(ws.path().to_path_buf()),
+            None,
+            false,
+            Some(state.path()),
+            "outline-unanchored",
+        )
+        .unwrap();
+
+        // Per-call anchors=false overrides defaultAnchors=true.
+        let out = execute_outline(
+            &eng,
+            &OutlineRequest {
+                path: "demo.rs".into(),
+                depth: 2,
+                anchors: Some(false),
+            },
+        )
+        .unwrap();
+        assert_eq!(out.structured_content["anchors"], false);
+        let text = out.structured_content["text"].as_str().unwrap();
+        assert!(!text.contains('│'), "unexpected anchor prefix:\n{text}");
+        assert!(text.contains("1: pub struct Alpha {"));
+        assert!(text.contains("5: impl Alpha {"));
+        assert!(text.contains("6:     pub fn run(&self) -> i32 {"));
+        assert!(text.contains("  [limit 3]"));
+        assert_eq!(eng.registry.lock().unwrap().allocated_count(), 0);
+
+        // Clipped line in unanchored mode uses `<line>: ... [clipped]` (not edit guidance).
+        let clipped = execute_outline(
+            &eng,
+            &OutlineRequest {
+                path: "long.rs".into(),
+                depth: 2,
+                anchors: Some(false),
+            },
+        )
+        .unwrap();
+        let ctext = clipped.structured_content["text"].as_str().unwrap();
+        assert!(!ctext.contains('│'));
+        assert!(ctext.contains("1: pub fn "));
+        assert!(ctext.contains("... [clipped]"));
+        assert!(!ctext.contains("read before editing"));
+
+        // Fallback preview & directory outline in unanchored mode allocate zero anchors.
+        let fb = execute_outline(
+            &eng,
+            &OutlineRequest {
+                path: "plain.xyz".into(),
+                depth: 2,
+                anchors: Some(false),
+            },
+        )
+        .unwrap();
+        let fb_text = fb.structured_content["text"].as_str().unwrap();
+        assert!(!fb_text.contains('│'));
+        assert!(fb_text.contains("1: hello"));
+        assert!(fb_text.contains("2: world"));
+
+        let dir_out = execute_outline(
+            &eng,
+            &OutlineRequest {
+                path: ".".into(),
+                depth: 2,
+                anchors: Some(false),
+            },
+        )
+        .unwrap();
+        assert_eq!(dir_out.structured_content["anchors"], false);
+        assert!(
+            !dir_out.structured_content["text"]
+                .as_str()
+                .unwrap()
+                .contains('│')
+        );
+        assert_eq!(eng.registry.lock().unwrap().allocated_count(), 0);
+
+        // Config defaultAnchors=false governs omitted anchors, while anchors=true overrides it.
+        eng.update_config_kv(&["defaultAnchors=false".into()], false)
+            .unwrap();
+        let cfg_off = execute_outline(
+            &eng,
+            &OutlineRequest {
+                path: "demo.rs".into(),
+                depth: 2,
+                anchors: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(cfg_off.structured_content["anchors"], false);
+        assert_eq!(eng.registry.lock().unwrap().allocated_count(), 0);
+
+        let override_on = execute_outline(
+            &eng,
+            &OutlineRequest {
+                path: "demo.rs".into(),
+                depth: 2,
+                anchors: Some(true),
+            },
+        )
+        .unwrap();
+        assert_eq!(override_on.structured_content["anchors"], true);
+        assert!(
+            override_on.structured_content["text"]
+                .as_str()
+                .unwrap()
+                .contains('│')
+        );
+        assert!(eng.registry.lock().unwrap().allocated_count() > 0);
+    }
+
 }

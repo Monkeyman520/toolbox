@@ -77,22 +77,26 @@ async fn main() {
                 ))
             }),
         Command::Read(args) => open_engine(None).and_then(|eng| {
+            let anchors = args.effective_anchors_override();
             execute_read(
                 &eng,
                 &ReadRequest {
                     path: args.path,
                     offset: args.offset,
                     limit: args.limit,
+                    anchors,
                 },
             )
             .map(Some)
         }),
         Command::Outline(args) => open_engine(None).and_then(|eng| {
+            let anchors = args.effective_anchors_override();
             execute_outline(
                 &eng,
                 &OutlineRequest {
                     path: args.path,
                     depth: args.depth,
+                    anchors,
                 },
             )
             .map(Some)

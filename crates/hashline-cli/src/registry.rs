@@ -106,6 +106,10 @@ impl AnchorRegistry {
         &self.session_key
     }
 
+    pub fn allocated_count(&self) -> usize {
+        self.owned_count
+    }
+
     fn replay_sidecar(&mut self) -> HashlineResult<()> {
         if !self.sidecar_path.exists() {
             return Ok(());

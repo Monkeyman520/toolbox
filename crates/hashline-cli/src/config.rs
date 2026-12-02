@@ -74,6 +74,8 @@ pub struct Config {
     pub undo_retention_days: u32,
     #[serde(default = "default_grep_timeout_ms")]
     pub grep_timeout_ms: u64,
+    #[serde(default = "default_true")]
+    pub default_anchors: bool,
 }
 
 const fn default_true() -> bool {
@@ -110,6 +112,7 @@ impl Default for Config {
             diff_context_lines: 1,
             undo_retention_days: 30,
             grep_timeout_ms: DEFAULT_GREP_TIMEOUT_MS,
+            default_anchors: true,
         }
     }
 }
@@ -368,5 +371,24 @@ mod tests {
         save_config(dir.path(), &high).unwrap();
         let (loaded_high, _) = load_config(dir.path()).unwrap();
         assert_eq!(loaded_high.grep_timeout_ms, MAX_GREP_TIMEOUT_MS);
+    }
+
+    #[test]
+    fn default_anchors_defaults_true_and_roundtrips() {
+        let dir = TempDir::new().unwrap();
+
+        // Legacy JSON without defaultAnchors deserializes cleanly as true.
+        fs::write(config_path(dir.path()), r#"{}"#).unwrap();
+        let (legacy, corrupted) = load_config(dir.path()).unwrap();
+        assert!(!corrupted);
+        assert!(legacy.default_anchors);
+
+        let off = Config {
+            default_anchors: false,
+            ..Default::default()
+        };
+        save_config(dir.path(), &off).unwrap();
+        let (loaded_off, _) = load_config(dir.path()).unwrap();
+        assert!(!loaded_off.default_anchors);
     }
 }

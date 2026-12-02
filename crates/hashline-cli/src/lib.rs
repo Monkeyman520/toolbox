@@ -209,6 +209,7 @@ fn apply_config_setting(cfg: &mut Config, key: &str, val: &str) -> HashlineResul
                 )
             })?;
         }
+        "defaultAnchors" => cfg.default_anchors = parse_bool(val, key)?,
         other => {
             return Err(HashlineError::new(
                 ErrorCode::Config,
@@ -268,6 +269,7 @@ mod core_ops_tests {
                 path: "demo.ts".into(),
                 offset: None,
                 limit: None,
+                anchors: None,
             },
         )
         .unwrap();
@@ -370,6 +372,7 @@ mod core_ops_tests {
                 path: "a.rs".into(),
                 offset: None,
                 limit: None,
+                anchors: None,
             },
         )
         .unwrap();
@@ -412,6 +415,7 @@ mod core_ops_tests {
                 path: "a.rs".into(),
                 offset: None,
                 limit: None,
+                anchors: None,
             },
         )
         .unwrap();
@@ -422,6 +426,7 @@ mod core_ops_tests {
                 path: "b.rs".into(),
                 offset: None,
                 limit: None,
+                anchors: None,
             },
         )
         .unwrap();
@@ -501,6 +506,7 @@ mod core_ops_tests {
                 path: "a.rs".into(),
                 offset: None,
                 limit: None,
+                anchors: None,
             },
         )
         .unwrap();
@@ -527,6 +533,7 @@ mod core_ops_tests {
                 path: "b.rs".into(),
                 offset: None,
                 limit: None,
+                anchors: None,
             },
         )
         .unwrap();
