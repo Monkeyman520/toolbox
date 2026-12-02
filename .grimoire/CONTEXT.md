@@ -18,7 +18,7 @@
   - communicates with HashlineEdit
 
 ### HashlineEdit
-- **Definition:** A `pi-hashline-edit-pro` (v7.2.1)-parity hash-anchored file inspection and editing engine where every served line receives an exclusively allocated, session-scoped 5-character lowercase tokenizer-friendly anchor (`anchor│content`) backed by a curated 1,353,139-entry table, canonicalized xxHash32 line checksums, and SQLite-persisted snapshots and single-level undo. Stale or drifted anchors are strictly rejected with fresh-anchor feedback rather than fuzzy-matched. Exposes the 9 upstream operations (`read`, `outline`, `replace`, `replace_match`, `insert`, `copy`, `move`, `grep`, `undo_last_change`) plus MCP-native `write` (with hash-echo protection and auto-read) and explicit atomic `batch`.
+- **Definition:** A `pi-hashline-edit-pro` (v7.2.1)-parity hash-anchored file inspection and editing engine where every served line receives an exclusively allocated, session-scoped 5-character lowercase tokenizer-friendly anchor (`anchor│content`) backed by a curated 1,353,139-entry table, canonicalized xxHash64 line checksums, and SQLite-persisted snapshots and single-level undo. Stale or drifted anchors are strictly rejected with fresh-anchor feedback rather than fuzzy-matched. Exposes the 9 upstream operations (`read`, `outline`, `replace`, `replace_match`, `insert`, `copy`, `move`, `grep`, `undo_last_change`) plus MCP-native `write` (with hash-echo protection and auto-read) and explicit atomic `batch`.
 - **Synonyms:** Hashline, `hashline`, `pi-hashline-edit-pro` parity
 - **Relationships:**
   - belongs to `toolbox`
