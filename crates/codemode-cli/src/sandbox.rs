@@ -3471,20 +3471,25 @@ return checks;
         let spawn_cmd = "powershell -NoProfile -Command Set-Content -Path child.pid -Value $PID -NoNewline; Start-Sleep -Seconds 30";
         #[cfg(not(windows))]
         let spawn_cmd = "echo $$ > child.pid && exec sleep 30";
+        #[cfg(windows)]
+        let poll_wait_cmd = "ping -n 2 127.0.0.1 >nul";
+        #[cfg(not(windows))]
+        let poll_wait_cmd = "sleep 0.05";
 
         let code = format!(
             r#"
 // Fire-and-forget unawaited long-running bash command:
 const _bg = tools.bash({{ command: "{spawn_cmd}", timeout_ms: 30000 }});
-// Wait via tools.read polling until the child has written its PID file so we know it actually spawned.
-for (let i = 0; i < 60; i++) {{
+// Wait via tools.read polling (up to 20s) until the child has written its PID file so we know it actually spawned.
+const deadline = Date.now() + 20000;
+while (Date.now() < deadline) {{
   try {{
     const r = await tools.read({{ path: "child.pid" }});
     if (r.kind === "text" && r.content.trim().length > 0) {{
       return r.content.trim();
     }}
   }} catch {{}}
-  await tools.bash({{ command: "echo wait" }});
+  await tools.bash({{ command: "{poll_wait_cmd}" }});
 }}
 throw new Error("child.pid never appeared");
 "#
