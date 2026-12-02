@@ -1,6 +1,6 @@
 ---
 name: codemode
-description: Execute batched local file reads, surgical edits, and shell commands inside an isolated QuickJS TypeScript/JavaScript sandbox using Pi-style CodeMode to minimize turns and context bloat.
+description: Execute batched local file reads, surgical edits, shell commands, and aggregated upstream MCP server tools with runtime tool discovery inside an isolated QuickJS TypeScript/JavaScript sandbox using Pi-style CodeMode to minimize turns and context bloat.
 ---
 
 # Pi-Style CodeMode (`/codemode`)
@@ -9,6 +9,7 @@ Use the `codemode` MCP tool whenever a task benefits from scripted control flow,
 - Reading and cross-referencing multiple files concurrently (`Promise.all`)
 - Searching, parsing JSON/TOML/logs, and returning only matching excerpts
 - Applying coordinated edits across several files and immediately running build/test verification in one turn
+- Discovering and batch-orchestrating upstream MCP server tools (`--mcp-config` / `CODEMODE_MCP_CONFIG`, `--no-builtin-tools`, `--allow-tools`) via `tools.<ns>__<tool>` and in-sandbox `ALL_TOOLS` / `searchTools` / `describeTool` / `describeNamespace` with zero host schema bloat
 
 ## Sandbox Contract
 
@@ -46,6 +47,22 @@ declare const console: {
   warn(...args: unknown[]): void;
   error(...args: unknown[]): void;
 };
+
+declare const ALL_TOOLS: ReadonlyArray<{ name: string; description: string }>;
+declare function searchTools(
+  query: string,
+  options?: { limit?: number; namespace?: string },
+): Promise<Array<{ name: string; description: string }>>;
+declare function describeTool(name: string): Promise<string | undefined>;
+declare function describeNamespace(name: string): Promise<
+  | {
+      name: string;
+      description?: string;
+      instructions?: string;
+      tools: string[];
+    }
+  | undefined
+>;
 ```
 
 ## Pattern Example
@@ -66,4 +83,17 @@ await Promise.all(
 );
 
 return { checked: files.length, todo_files: hits };
+```
+
+## Upstream MCP Discovery & Orchestration Example
+
+```ts
+// Discover deferred upstream tools in-sandbox (zero LLM schema tax):
+const hits = await searchTools("outline", { limit: 5 });
+const doc = await describeTool("hashline__outline");
+const [outline, rawFile] = await Promise.all([
+  tools.hashline__outline({ path: "src/lib.rs" }),
+  tools.read({ path: "src/lib.rs", limit: 40 }),
+]);
+return { topHit: hits[0]?.name, hasDoc: Boolean(doc), outline, lines: rawFile.kind === "text" ? rawFile.total_lines : 0 };
 ```
