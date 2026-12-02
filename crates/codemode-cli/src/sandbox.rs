@@ -22,7 +22,9 @@ use crate::options::{
 pub use crate::shell::CancelToken;
 use crate::shell::{self, BashArgs};
 use crate::store::{StoreBackend, StoreSession};
+use crate::tool_registry::{BuiltinToolKind, ToolRegistry, ToolRegistrySnapshot, ToolTarget};
 use crate::transpile::{LineMap, transpile_script};
+use crate::upstream_mcp::{UpstreamCallResult, UpstreamError};
 
 pub const MAX_VM_OUTPUT_CHARS: usize = 16 * 1024 * 1024;
 pub const MAX_VM_OUTPUT_CALLS: usize = 100_000;
@@ -123,6 +125,7 @@ pub struct ExecuteRequest {
     pub ceilings: BudgetCeilings,
     pub cancel: Option<CancelToken>,
     pub store: Option<Arc<StoreBackend>>,
+    pub registry: Option<Arc<ToolRegistry>>,
 }
 
 #[derive(Debug, Default)]
@@ -212,6 +215,8 @@ struct SandboxState {
     host_ctx: Arc<HostContext>,
     collector: Arc<Mutex<Collector>>,
     store_session: Arc<Mutex<StoreSession>>,
+    registry: Arc<ToolRegistry>,
+    registry_snapshot: Arc<ToolRegistrySnapshot>,
     ledger: Arc<Mutex<CallLedger>>,
     pending_calls: Arc<AtomicUsize>,
     next_call_id: Arc<AtomicU64>,
@@ -445,8 +450,63 @@ pub async fn execute(ctx: HostContext, req: ExecuteRequest) -> ExecutionResult {
         None => StoreSession::empty(),
     };
 
+    let registry = req
+        .registry
+        .unwrap_or_else(|| Arc::new(ToolRegistry::builtin_only()));
     let tokio_handle = tokio::runtime::Handle::current();
     let cancel = req.cancel;
+
+    let discovery_deadline = started + Duration::from_millis(budgets.timeout_ms);
+    let registry_snapshot = {
+        let remaining = discovery_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return build_early_failure(
+                started,
+                budgets,
+                StructuredError {
+                    kind: ErrorKind::Timeout,
+                    name: None,
+                    message: format!("execution timed out after {}ms", budgets.timeout_ms),
+                    stack: None,
+                },
+            );
+        }
+        let sleep = tokio::time::sleep(remaining);
+        tokio::pin!(sleep);
+        let cancel_fut = wait_for_cancel(cancel.clone());
+        tokio::pin!(cancel_fut);
+        let snap_fut = registry.snapshot();
+        tokio::pin!(snap_fut);
+
+        tokio::select! {
+            biased;
+            _ = &mut cancel_fut => {
+                return build_early_failure(
+                    started,
+                    budgets,
+                    StructuredError {
+                        kind: ErrorKind::Aborted,
+                        name: None,
+                        message: "execution aborted".to_string(),
+                        stack: None,
+                    },
+                );
+            }
+            snap = &mut snap_fut => snap,
+            _ = &mut sleep => {
+                return build_early_failure(
+                    started,
+                    budgets,
+                    StructuredError {
+                        kind: ErrorKind::Timeout,
+                        name: None,
+                        message: format!("execution timed out after {}ms", budgets.timeout_ms),
+                        stack: None,
+                    },
+                );
+            }
+        }
+    };
 
     let join_res = tokio::task::spawn_blocking(move || {
         run_in_quickjs_blocking(
@@ -457,6 +517,8 @@ pub async fn execute(ctx: HostContext, req: ExecuteRequest) -> ExecutionResult {
             cancel,
             store_backend,
             store_session,
+            registry,
+            registry_snapshot,
             started,
             tokio_handle,
         )
@@ -527,6 +589,8 @@ fn run_in_quickjs_blocking(
     external_cancel: Option<CancelToken>,
     store_backend: Option<Arc<StoreBackend>>,
     store_session: StoreSession,
+    registry: Arc<ToolRegistry>,
+    registry_snapshot: Arc<ToolRegistrySnapshot>,
     started: Instant,
     tokio_handle: tokio::runtime::Handle,
 ) -> ExecutionResult {
@@ -602,6 +666,8 @@ fn run_in_quickjs_blocking(
         host_ctx: Arc::new(host_ctx),
         collector: Arc::new(Mutex::new(Collector::default())),
         store_session: Arc::new(Mutex::new(store_session)),
+        registry,
+        registry_snapshot,
         ledger: Arc::new(Mutex::new(CallLedger::default())),
         pending_calls: Arc::new(AtomicUsize::new(0)),
         next_call_id: Arc::new(AtomicU64::new(1)),
@@ -1145,6 +1211,76 @@ fn install_host_bridge<'js>(
     globals.set("__cm_store_set", host_store_set)?;
     globals.set("__cm_store_delete", host_store_delete)?;
 
+    let search_state = Arc::clone(&state);
+    let host_search_tools = Func::from(move |query: String, options_json: String| -> String {
+        #[derive(Deserialize)]
+        struct SearchOpts {
+            limit: Option<usize>,
+            namespace: Option<String>,
+        }
+        let opts: SearchOpts = match serde_json::from_str(&options_json) {
+            Ok(o) => o,
+            Err(err) => {
+                return typed_err_envelope(
+                    "TypeError",
+                    format!("invalid searchTools options: {err}"),
+                );
+            }
+        };
+        let results = search_state.registry_snapshot.search_tools(
+            &query,
+            opts.namespace.as_deref(),
+            opts.limit,
+        );
+        ok_envelope(results)
+    });
+
+    let describe_tool_state = Arc::clone(&state);
+    let host_describe_tool = Func::from(move |name: String| -> String {
+        ok_envelope(describe_tool_state.registry_snapshot.describe_tool(&name))
+    });
+
+    let describe_ns_state = Arc::clone(&state);
+    let host_describe_namespace = Func::from(move |name: String| -> String {
+        ok_envelope(
+            describe_ns_state
+                .registry_snapshot
+                .describe_namespace(&name),
+        )
+    });
+
+    let all_tools_json = serde_json::to_string(&state.registry_snapshot.all_tools)
+        .unwrap_or_else(|_| "[]".to_string());
+    let binding_entries: Vec<(&str, &str)> = state
+        .registry_snapshot
+        .js_bindings
+        .iter()
+        .filter_map(|(prop, &idx)| {
+            state
+                .registry_snapshot
+                .tools
+                .get(idx)
+                .map(|t| (prop.as_str(), t.canonical_name.as_str()))
+        })
+        .collect();
+    let tool_bindings_json =
+        serde_json::to_string(&binding_entries).unwrap_or_else(|_| "[]".to_string());
+
+    let mut offline_prefixes: Vec<String> = Vec::new();
+    for (ns_id, configured_ns) in &state.registry_snapshot.offline_namespaces {
+        offline_prefixes.push(format!("{ns_id}__"));
+        offline_prefixes.push(format!("{configured_ns}/"));
+    }
+    let offline_prefixes_json =
+        serde_json::to_string(&offline_prefixes).unwrap_or_else(|_| "[]".to_string());
+
+    globals.set("__cm_search_tools", host_search_tools)?;
+    globals.set("__cm_describe_tool", host_describe_tool)?;
+    globals.set("__cm_describe_namespace", host_describe_namespace)?;
+    globals.set("__cm_all_tools_json", all_tools_json)?;
+    globals.set("__cm_tool_bindings_json", tool_bindings_json)?;
+    globals.set("__cm_offline_prefixes_json", offline_prefixes_json)?;
+
     let bootstrap = r#"
 (() => {
   "use strict";
@@ -1157,6 +1293,12 @@ fn install_host_bridge<'js>(
   const _storeGet = globalThis.__cm_store_get;
   const _storeSet = globalThis.__cm_store_set;
   const _storeDelete = globalThis.__cm_store_delete;
+  const _searchTools = globalThis.__cm_search_tools;
+  const _describeTool = globalThis.__cm_describe_tool;
+  const _describeNamespace = globalThis.__cm_describe_namespace;
+  const _allToolsJson = globalThis.__cm_all_tools_json;
+  const _toolBindingsJson = globalThis.__cm_tool_bindings_json;
+  const _offlinePrefixesJson = globalThis.__cm_offline_prefixes_json;
 
   delete globalThis.__cm_invoke;
   delete globalThis.__cm_text;
@@ -1166,6 +1308,12 @@ fn install_host_bridge<'js>(
   delete globalThis.__cm_store_get;
   delete globalThis.__cm_store_set;
   delete globalThis.__cm_store_delete;
+  delete globalThis.__cm_search_tools;
+  delete globalThis.__cm_describe_tool;
+  delete globalThis.__cm_describe_namespace;
+  delete globalThis.__cm_all_tools_json;
+  delete globalThis.__cm_tool_bindings_json;
+  delete globalThis.__cm_offline_prefixes_json;
 
   // Capture intrinsic closures before exposing anything or locking down globals.
   const _Object = Object;
@@ -1181,6 +1329,10 @@ fn install_host_bridge<'js>(
   const _MathFloor = Math.floor;
   const _MathMax = Math.max;
   const _MathMin = Math.min;
+  const _NumberIsInteger = Number.isInteger;
+  const _ArrayIsArray = Array.isArray;
+  const _promiseResolve = Promise.resolve.bind(Promise);
+  const _promiseReject = Promise.reject.bind(Promise);
   const _jsonStringify = JSON.stringify;
   const _jsonParse = JSON.parse;
   const _promiseThen = Promise.prototype.then;
@@ -1323,7 +1475,7 @@ fn install_host_bridge<'js>(
     return bestKey;
   }
 
-  function createNamespaceProxy(rawTarget, namespaceName) {
+  function createNamespaceProxy(rawTarget, namespaceName, offlinePrefixes) {
     const frozenTarget = _freeze(rawTarget);
     const validKeys = _freeze(_keys(frozenTarget));
     return new _Proxy(frozenTarget, {
@@ -1339,13 +1491,22 @@ fn install_host_bridge<'js>(
         ) {
           return _Reflect.get(target, prop, receiver);
         }
-        const suggestion = findClosestKey(_String(prop), validKeys);
+        const propStr = _String(prop);
+        for (let i = 0; i < offlinePrefixes.length; i++) {
+          const pfx = offlinePrefixes[i];
+          if (propStr.length > pfx.length && _call.call(_strStartsWith, propStr, pfx)) {
+            return (args) => invokeTool(propStr, args);
+          }
+        }
+        const suggestion = findClosestKey(propStr, validKeys);
         if (suggestion !== null) {
           throw new _TypeError(
-            `${namespaceName}.${_String(prop)} does not exist. Did you mean ${namespaceName}.${suggestion}?`
+            `${namespaceName}.${propStr} does not exist. Did you mean ${namespaceName}.${suggestion}? Inspect ALL_TOOLS or call searchTools(query) to discover available tools.`
           );
         }
-        throw new _TypeError(`${namespaceName}.${_String(prop)} does not exist.`);
+        throw new _TypeError(
+          `${namespaceName}.${propStr} does not exist. Inspect ALL_TOOLS or call searchTools(query) to discover available tools.`
+        );
       },
       set(_target, prop) {
         throw new _TypeError(`Cannot assign to property '${_String(prop)}' of frozen ${namespaceName}`);
@@ -1359,23 +1520,16 @@ fn install_host_bridge<'js>(
     });
   }
 
-  const toolsProxy = createNamespaceProxy(
-    {
-      read(args) {
-        return invokeTool("read", args);
-      },
-      write(args) {
-        return invokeTool("write", args);
-      },
-      edit(args) {
-        return invokeTool("edit", args);
-      },
-      bash(args) {
-        return invokeTool("bash", args);
-      },
-    },
-    "tools"
-  );
+  const rawToolsTarget = {};
+  const bindingEntries = _jsonParse(_toolBindingsJson);
+  for (let i = 0; i < bindingEntries.length; i++) {
+    const propKey = bindingEntries[i][0];
+    const dispatchName = bindingEntries[i][1];
+    rawToolsTarget[propKey] = (args) => invokeTool(dispatchName, args);
+  }
+  const offlinePrefixes = _freeze(_jsonParse(_offlinePrefixesJson));
+
+  const toolsProxy = createNamespaceProxy(rawToolsTarget, "tools", offlinePrefixes);
 
   globalThis.tools = toolsProxy;
 
@@ -1444,6 +1598,66 @@ fn install_host_bridge<'js>(
     warn: (...args) => emitConsole("WARN", args),
     error: (...args) => emitConsole("ERROR", args),
   });
+
+  const allToolsArr = _jsonParse(_allToolsJson);
+  for (let i = 0; i < allToolsArr.length; i++) {
+    _freeze(allToolsArr[i]);
+  }
+  globalThis.ALL_TOOLS = _freeze(allToolsArr);
+
+  globalThis.searchTools = (query, options) => {
+    if (typeof query !== "string") {
+      return _promiseReject(new _TypeError("searchTools(query, options?) requires a string query"));
+    }
+    const payload = {};
+    if (options !== undefined && options !== null) {
+      if (typeof options !== "object" || _ArrayIsArray(options)) {
+        return _promiseReject(new _TypeError("searchTools options must be an object"));
+      }
+      if (options.limit !== undefined) {
+        if (typeof options.limit !== "number" || !_NumberIsInteger(options.limit) || options.limit < 0) {
+          return _promiseReject(new _TypeError("searchTools options.limit must be a non-negative integer"));
+        }
+        payload.limit = options.limit;
+      }
+      if (options.namespace !== undefined) {
+        if (typeof options.namespace !== "string") {
+          return _promiseReject(new _TypeError("searchTools options.namespace must be a string"));
+        }
+        payload.namespace = options.namespace;
+      }
+    }
+    try {
+      const res = unwrap(_searchTools(query, _jsonStringify(payload)));
+      return _promiseResolve(res);
+    } catch (err) {
+      return _promiseReject(err);
+    }
+  };
+
+  globalThis.describeTool = (name) => {
+    if (typeof name !== "string") {
+      return _promiseReject(new _TypeError("describeTool(name) requires a string tool name"));
+    }
+    try {
+      const res = unwrap(_describeTool(name));
+      return _promiseResolve(res === null ? undefined : res);
+    } catch (err) {
+      return _promiseReject(err);
+    }
+  };
+
+  globalThis.describeNamespace = (name) => {
+    if (typeof name !== "string") {
+      return _promiseReject(new _TypeError("describeNamespace(name) requires a string namespace name"));
+    }
+    try {
+      const res = unwrap(_describeNamespace(name));
+      return _promiseResolve(res === null ? undefined : res);
+    } catch (err) {
+      return _promiseReject(err);
+    }
+  };
 
   // Override-mistake mitigation on built-in prototypes prior to recursive freeze.
   const OVERRIDE_PROPS = ["constructor", "name", "message", "toString", "valueOf", "toJSON"];
@@ -1623,107 +1837,224 @@ async fn dispatch_host_tool(
         );
     }
 
-    match tool_name {
-        "read" => match serde_json::from_str::<ReadArgs>(&args_json) {
-            Ok(args) => {
-                let read_ctx = Arc::clone(&state.host_ctx);
-                match tokio::task::spawn_blocking(move || host_tools::read_file(&read_ctx, args))
-                    .await
-                {
-                    Ok(Ok(val)) => (ok_envelope(val), CallStatus::Ok),
-                    Ok(Err(err)) => (err_envelope(err.to_string()), CallStatus::Error),
-                    Err(join_err) => (
-                        err_envelope(format!("read worker failed: {join_err}")),
+    if let Some(tool) = state.registry_snapshot.resolve(tool_name) {
+        return match &tool.target {
+            ToolTarget::Builtin(BuiltinToolKind::Read) => {
+                match serde_json::from_str::<ReadArgs>(&args_json) {
+                    Ok(args) => {
+                        let read_ctx = Arc::clone(&state.host_ctx);
+                        match tokio::task::spawn_blocking(move || {
+                            host_tools::read_file(&read_ctx, args)
+                        })
+                        .await
+                        {
+                            Ok(Ok(val)) => (ok_envelope(val), CallStatus::Ok),
+                            Ok(Err(err)) => (err_envelope(err.to_string()), CallStatus::Error),
+                            Err(join_err) => (
+                                err_envelope(format!("read worker failed: {join_err}")),
+                                CallStatus::Error,
+                            ),
+                        }
+                    }
+                    Err(err) => (
+                        err_envelope(format!("invalid tools.read args: {err}")),
                         CallStatus::Error,
                     ),
                 }
             }
-            Err(err) => (
-                err_envelope(format!("invalid tools.read args: {err}")),
-                CallStatus::Error,
-            ),
-        },
-        "write" => match serde_json::from_str::<WriteArgs>(&args_json) {
-            Ok(args) => {
-                let write_ctx = Arc::clone(&state.host_ctx);
-                match tokio::task::spawn_blocking(move || host_tools::write_file(&write_ctx, args))
-                    .await
-                {
-                    Ok(Ok(val)) => (ok_envelope(val), CallStatus::Ok),
-                    Ok(Err(err)) => (err_envelope(err.to_string()), CallStatus::Error),
-                    Err(join_err) => (
-                        err_envelope(format!("write worker failed: {join_err}")),
+            ToolTarget::Builtin(BuiltinToolKind::Write) => {
+                match serde_json::from_str::<WriteArgs>(&args_json) {
+                    Ok(args) => {
+                        let write_ctx = Arc::clone(&state.host_ctx);
+                        match tokio::task::spawn_blocking(move || {
+                            host_tools::write_file(&write_ctx, args)
+                        })
+                        .await
+                        {
+                            Ok(Ok(val)) => (ok_envelope(val), CallStatus::Ok),
+                            Ok(Err(err)) => (err_envelope(err.to_string()), CallStatus::Error),
+                            Err(join_err) => (
+                                err_envelope(format!("write worker failed: {join_err}")),
+                                CallStatus::Error,
+                            ),
+                        }
+                    }
+                    Err(err) => (
+                        err_envelope(format!("invalid tools.write args: {err}")),
                         CallStatus::Error,
                     ),
                 }
             }
-            Err(err) => (
-                err_envelope(format!("invalid tools.write args: {err}")),
-                CallStatus::Error,
-            ),
-        },
-        "edit" => match serde_json::from_str::<EditArgs>(&args_json) {
-            Ok(args) => {
-                let edit_ctx = Arc::clone(&state.host_ctx);
-                match tokio::task::spawn_blocking(move || host_tools::edit_file(&edit_ctx, args))
-                    .await
-                {
-                    Ok(Ok(val)) => (ok_envelope(val), CallStatus::Ok),
-                    Ok(Err(err)) => (err_envelope(err.to_string()), CallStatus::Error),
-                    Err(join_err) => (
-                        err_envelope(format!("edit worker failed: {join_err}")),
+            ToolTarget::Builtin(BuiltinToolKind::Edit) => {
+                match serde_json::from_str::<EditArgs>(&args_json) {
+                    Ok(args) => {
+                        let edit_ctx = Arc::clone(&state.host_ctx);
+                        match tokio::task::spawn_blocking(move || {
+                            host_tools::edit_file(&edit_ctx, args)
+                        })
+                        .await
+                        {
+                            Ok(Ok(val)) => (ok_envelope(val), CallStatus::Ok),
+                            Ok(Err(err)) => (err_envelope(err.to_string()), CallStatus::Error),
+                            Err(join_err) => (
+                                err_envelope(format!("edit worker failed: {join_err}")),
+                                CallStatus::Error,
+                            ),
+                        }
+                    }
+                    Err(err) => (
+                        err_envelope(format!("invalid tools.edit args: {err}")),
                         CallStatus::Error,
                     ),
                 }
             }
-            Err(err) => (
-                err_envelope(format!("invalid tools.edit args: {err}")),
-                CallStatus::Error,
-            ),
-        },
-        "bash" => match serde_json::from_str::<BashArgs>(&args_json) {
-            Ok(mut args) => {
-                let remaining_ms = state
-                    .deadline
-                    .saturating_duration_since(Instant::now())
-                    .as_millis() as u64;
-                if remaining_ms == 0 {
-                    (
-                        err_envelope(HostToolError::CommandTimeout { timeout_ms: 0 }.to_string()),
-                        CallStatus::Cancelled,
-                    )
-                } else {
-                    let requested = args
-                        .timeout_ms
-                        .unwrap_or(state.host_ctx.default_bash_timeout_ms);
-                    args.timeout_ms = Some(requested.min(remaining_ms).max(1));
+            ToolTarget::Builtin(BuiltinToolKind::Bash) => {
+                match serde_json::from_str::<BashArgs>(&args_json) {
+                    Ok(mut args) => {
+                        let remaining_ms = state
+                            .deadline
+                            .saturating_duration_since(Instant::now())
+                            .as_millis() as u64;
+                        if remaining_ms == 0 {
+                            (
+                                err_envelope(
+                                    HostToolError::CommandTimeout { timeout_ms: 0 }.to_string(),
+                                ),
+                                CallStatus::Cancelled,
+                            )
+                        } else {
+                            let requested = args
+                                .timeout_ms
+                                .unwrap_or(state.host_ctx.default_bash_timeout_ms);
+                            args.timeout_ms = Some(requested.min(remaining_ms).max(1));
 
-                    let res = shell::run_bash_with_cancel(
-                        &state.host_ctx,
-                        args,
-                        Some(state.exec_cancel.clone()),
+                            let res = shell::run_bash_with_cancel(
+                                &state.host_ctx,
+                                args,
+                                Some(state.exec_cancel.clone()),
+                            )
+                            .await;
+
+                            match res {
+                                Ok(val) => (ok_envelope(val), CallStatus::Ok),
+                                Err(HostToolError::CommandAborted) => (
+                                    err_envelope(HostToolError::CommandAborted.to_string()),
+                                    CallStatus::Cancelled,
+                                ),
+                                Err(err) => (err_envelope(err.to_string()), CallStatus::Error),
+                            }
+                        }
+                    }
+                    Err(err) => (
+                        err_envelope(format!("invalid tools.bash args: {err}")),
+                        CallStatus::Error,
+                    ),
+                }
+            }
+            ToolTarget::Upstream {
+                namespace,
+                raw_tool_name,
+                has_output_schema,
+            } => {
+                let args_val = match parse_upstream_tool_args(&args_json) {
+                    Ok(v) => v,
+                    Err(msg) => return (err_envelope(msg), CallStatus::Error),
+                };
+                let remaining = state.deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return (
+                        err_envelope(format!("upstream MCP request to `{namespace}` timed out")),
+                        CallStatus::Cancelled,
+                    );
+                }
+                let res = state
+                    .registry
+                    .call_upstream_tool(
+                        namespace,
+                        raw_tool_name,
+                        args_val,
+                        Some(&state.exec_cancel),
+                        remaining,
                     )
                     .await;
-
-                    match res {
-                        Ok(val) => (ok_envelope(val), CallStatus::Ok),
-                        Err(HostToolError::CommandAborted) => (
-                            err_envelope(HostToolError::CommandAborted.to_string()),
-                            CallStatus::Cancelled,
-                        ),
-                        Err(err) => (err_envelope(err.to_string()), CallStatus::Error),
-                    }
-                }
+                format_upstream_call_outcome(res, *has_output_schema)
             }
-            Err(err) => (
-                err_envelope(format!("invalid tools.bash args: {err}")),
-                CallStatus::Error,
-            ),
-        },
-        other => (
-            err_envelope(format!("unknown host tool `{other}`")),
-            CallStatus::Error,
+        };
+    }
+
+    if let Some((namespace, tool_suffix)) = state
+        .registry_snapshot
+        .match_offline_namespace_call(tool_name)
+    {
+        let args_val = match parse_upstream_tool_args(&args_json) {
+            Ok(v) => v,
+            Err(msg) => return (err_envelope(msg), CallStatus::Error),
+        };
+        let remaining = state.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return (
+                err_envelope(format!("upstream MCP request to `{namespace}` timed out")),
+                CallStatus::Cancelled,
+            );
+        }
+        return match state
+            .registry
+            .call_offline_upstream_tool(
+                &namespace,
+                &tool_suffix,
+                args_val,
+                Some(&state.exec_cancel),
+                remaining,
+            )
+            .await
+        {
+            Ok((call_res, has_output_schema)) => {
+                format_upstream_call_outcome(Ok(call_res), has_output_schema)
+            }
+            Err(err) => format_upstream_call_outcome(Err(err), false),
+        };
+    }
+
+    (
+        err_envelope(format!("unknown host tool `{tool_name}`")),
+        CallStatus::Error,
+    )
+}
+
+fn parse_upstream_tool_args(args_json: &str) -> Result<serde_json::Value, String> {
+    let val: serde_json::Value = serde_json::from_str(args_json)
+        .map_err(|err| format!("invalid upstream tool arguments JSON: {err}"))?;
+    match val {
+        serde_json::Value::Null => Ok(serde_json::json!({})),
+        serde_json::Value::Object(_) => Ok(val),
+        _ => Err("upstream tool arguments must be a JSON object".to_string()),
+    }
+}
+
+fn format_upstream_call_outcome(
+    res: Result<UpstreamCallResult, UpstreamError>,
+    has_output_schema: bool,
+) -> (String, CallStatus) {
+    match res {
+        Ok(call_res) => {
+            if has_output_schema
+                && !call_res.is_error
+                && let Some(structured) = call_res.structured_content
+            {
+                return (ok_envelope(structured), CallStatus::Ok);
+            }
+            let status = if call_res.is_error {
+                CallStatus::Error
+            } else {
+                CallStatus::Ok
+            };
+            (ok_envelope(call_res.raw), status)
+        }
+        Err(UpstreamError::Cancelled { .. }) => (
+            err_envelope("upstream MCP tool call cancelled".to_string()),
+            CallStatus::Cancelled,
         ),
+        Err(err) => (err_envelope(err.to_string()), CallStatus::Error),
     }
 }
 
@@ -2281,6 +2612,7 @@ mod tests {
             ceilings: BudgetCeilings::default(),
             cancel: None,
             store: None,
+            registry: None,
         }
     }
 
@@ -2585,6 +2917,7 @@ for (let i = 0; i < 100005; i++) {
                 ceilings: BudgetCeilings::default(),
                 cancel: Some(cancel),
                 store: None,
+                registry: None,
             },
         )
         .await;
@@ -2728,7 +3061,11 @@ return { name: e.name, str: e.toString(), isErr: e instanceof Error };
         assert!(!res_none.ok);
         let err_none = res_none.error.as_ref().unwrap();
         assert_eq!(err_none.name.as_deref(), Some("TypeError"));
-        assert_eq!(err_none.message, "tools.zzzzzz does not exist.");
+        assert_eq!(
+            err_none.message,
+            "tools.zzzzzz does not exist. Inspect ALL_TOOLS or call searchTools(query) to discover available tools."
+        );
+        assert!(!err_none.message.contains("Did you mean"));
 
         // `in`, `then` (Promise.resolve), and `toJSON` (JSON.stringify) must pass through cleanly.
         let ctx_pass = HostContext::new(dir.path().to_path_buf(), None).unwrap();
@@ -2768,6 +3105,7 @@ return {
             ceilings: BudgetCeilings::default(),
             cancel: None,
             store: Some(store),
+            registry: None,
         }
     }
 
@@ -3210,5 +3548,438 @@ throw new Error("child.pid never appeared");
         // Child created from an already-cancelled parent is immediately cancelled.
         let late_child = parent.child_token();
         assert!(late_child.is_cancelled());
+    }
+
+    #[tokio::test]
+    async fn discovery_globals_and_proxy_hints_work_and_validate_types() {
+        use crate::tool_registry::ToolFilterPolicy;
+        use crate::upstream_mcp::{
+            UpstreamDiscoveryStatus, UpstreamServerDiscovery, UpstreamToolDef,
+        };
+        use std::collections::BTreeMap;
+
+        let disc = UpstreamServerDiscovery {
+            namespace: "hashline".to_string(),
+            description: Some("Hash-anchored editing".to_string()),
+            instructions: Some("Use outline first.".to_string()),
+            status: UpstreamDiscoveryStatus::Ready,
+            tools: vec![
+                UpstreamToolDef {
+                    name: "outline".to_string(),
+                    description: Some("Structural tree-sitter outline".to_string()),
+                    input_schema: serde_json::json!({
+                        "type": "object",
+                        "properties": { "path": { "type": "string" } },
+                        "required": ["path"]
+                    }),
+                    output_schema: None,
+                },
+                UpstreamToolDef {
+                    name: "read".to_string(),
+                    description: Some("Anchored read".to_string()),
+                    input_schema: serde_json::json!({
+                        "type": "object",
+                        "properties": { "path": { "type": "string" } },
+                        "required": ["path"]
+                    }),
+                    output_schema: None,
+                },
+            ],
+        };
+        let snap = ToolRegistry::build_snapshot_from_discoveries(
+            &[disc],
+            &BTreeMap::new(),
+            &ToolFilterPolicy::default(),
+        );
+        let registry = Arc::new(ToolRegistry::from_snapshot(snap));
+
+        let dir = TempDir::new().unwrap();
+        let ctx = HostContext::new(dir.path().to_path_buf(), None).unwrap();
+        let res = execute(
+            ctx,
+            ExecuteRequest {
+                code: r#"
+const frozen = Object.isFrozen(ALL_TOOLS) && Object.isFrozen(ALL_TOOLS[0]);
+const hits = await searchTools("outline");
+const doc = await describeTool("hashline__outline");
+const aliasDoc = await describeTool("outline");
+const missingDoc = await describeTool("does_not_exist");
+const ns = await describeNamespace("hashline");
+const missingNs = await describeNamespace("nope");
+
+let typoMsg = "";
+try {
+  void (tools as any).hashline__outlin;
+} catch (e) {
+  typoMsg = `${(e as Error).name}: ${(e as Error).message}`;
+}
+
+let badSearchErr = "";
+try {
+  await (searchTools as any)(123);
+} catch (e) {
+  badSearchErr = (e as Error).name;
+}
+
+let badLimitErr = "";
+try {
+  await (searchTools as any)("outline", { limit: -1 });
+} catch (e) {
+  badLimitErr = (e as Error).name;
+}
+
+return {
+  frozen,
+  allCount: ALL_TOOLS.length,
+  topHit: hits[0]?.name,
+  docMatchesAlias: doc === aliasDoc && typeof doc === "string" && doc.includes("hashline__outline"),
+  missingDocIsUndef: missingDoc === undefined,
+  nsInstructions: ns?.instructions,
+  nsTools: ns?.tools,
+  missingNsIsUndef: missingNs === undefined,
+  typoMsg,
+  badSearchErr,
+  badLimitErr,
+};
+"#
+                .to_string(),
+                explicit_timeout_ms: Some(5_000),
+                explicit_max_output_tokens: None,
+                ceilings: BudgetCeilings::default(),
+                cancel: None,
+                store: None,
+                registry: Some(registry),
+            },
+        )
+        .await;
+
+        assert!(res.ok, "error: {:?}", res.error);
+        let OutputBlock::Text { text } = &res.blocks[0] else {
+            panic!("expected text block");
+        };
+        let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["frozen"], true);
+        assert_eq!(parsed["allCount"], 6);
+        assert_eq!(parsed["topHit"], "hashline__outline");
+        assert_eq!(parsed["docMatchesAlias"], true);
+        assert_eq!(parsed["missingDocIsUndef"], true);
+        assert_eq!(parsed["nsInstructions"], "Use outline first.");
+        assert_eq!(parsed["missingNsIsUndef"], true);
+        let typo = parsed["typoMsg"].as_str().unwrap();
+        assert!(typo.contains("TypeError"), "got: {typo}");
+        assert!(typo.contains("hashline__outline"), "got: {typo}");
+        assert!(typo.contains("ALL_TOOLS"), "got: {typo}");
+        assert!(typo.contains("searchTools"), "got: {typo}");
+        assert_eq!(parsed["badSearchErr"], "TypeError");
+        assert_eq!(parsed["badLimitErr"], "TypeError");
+    }
+
+    #[tokio::test]
+    async fn pure_mcp_mode_disables_builtin_tools_with_discovery_hint() {
+        use crate::tool_registry::ToolFilterPolicy;
+        use std::collections::BTreeMap;
+
+        let snap = ToolRegistry::build_snapshot_from_discoveries(
+            &[],
+            &BTreeMap::new(),
+            &ToolFilterPolicy {
+                no_builtin_tools: true,
+                allow_tools: None,
+            },
+        );
+        let registry = Arc::new(ToolRegistry::from_snapshot(snap));
+        let dir = TempDir::new().unwrap();
+        let ctx = HostContext::new(dir.path().to_path_buf(), None).unwrap();
+        let res = execute(
+            ctx,
+            ExecuteRequest {
+                code: r#"
+const ns = await describeNamespace("builtin");
+let errMsg = "";
+try {
+  await (tools as any).read({ path: "a.txt" });
+} catch (e) {
+  errMsg = `${(e as Error).name}: ${(e as Error).message}`;
+}
+return { allLen: ALL_TOOLS.length, builtinNs: ns === undefined, errMsg };
+"#
+                .to_string(),
+                explicit_timeout_ms: Some(5_000),
+                explicit_max_output_tokens: None,
+                ceilings: BudgetCeilings::default(),
+                cancel: None,
+                store: None,
+                registry: Some(registry),
+            },
+        )
+        .await;
+
+        assert!(res.ok, "error: {:?}", res.error);
+        let OutputBlock::Text { text } = &res.blocks[0] else {
+            panic!("expected text block");
+        };
+        let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["allLen"], 0);
+        assert_eq!(parsed["builtinNs"], true);
+        let msg = parsed["errMsg"].as_str().unwrap();
+        assert!(msg.contains("TypeError"), "got: {msg}");
+        assert!(msg.contains("ALL_TOOLS"), "got: {msg}");
+        assert!(msg.contains("searchTools"), "got: {msg}");
+    }
+
+    #[tokio::test]
+    async fn sandbox_orchestrates_live_http_upstream_structured_iserror_image_and_offline_catch() {
+        use crate::tool_registry::ToolFilterPolicy;
+        use crate::upstream_mcp::McpServersConfig;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // Minimal 1x1 PNG in base64 for upstream image block -> P1 image() compatibility check.
+        const TINY_PNG_B64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+
+        // Start a minimal in-process Streamable HTTP MCP test server.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 65536];
+                    let Ok(n) = socket.read(&mut buf).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        return;
+                    }
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    if req_str.starts_with("DELETE ") {
+                        let _ = socket
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    let body = req_str.split("\r\n\r\n").nth(1).unwrap_or("").trim();
+                    let Ok(rpc) = serde_json::from_str::<serde_json::Value>(body) else {
+                        return;
+                    };
+                    let method = rpc["method"].as_str().unwrap_or("");
+                    let id = rpc.get("id").cloned();
+
+                    let resp_body = match method {
+                        "initialize" => serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "protocolVersion": "2025-03-26",
+                                "capabilities": { "tools": {} },
+                                "serverInfo": { "name": "demo", "version": "1.0" },
+                                "instructions": "Demo HTTP server"
+                            }
+                        }),
+                        "notifications/initialized" => {
+                            let _ = socket
+                                .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                                .await;
+                            return;
+                        }
+                        "tools/list" => serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "tools": [
+                                    {
+                                        "name": "calc-sum",
+                                        "description": "Compute sum with structured output",
+                                        "inputSchema": {
+                                            "type": "object",
+                                            "properties": { "a": { "type": "number" }, "b": { "type": "number" } },
+                                            "required": ["a", "b"]
+                                        },
+                                        "outputSchema": {
+                                            "type": "object",
+                                            "properties": { "total": { "type": "number" } },
+                                            "required": ["total"]
+                                        }
+                                    },
+                                    {
+                                        "name": "soft_fail",
+                                        "description": "Returns MCP isError=true",
+                                        "inputSchema": { "type": "object" }
+                                    },
+                                    {
+                                        "name": "get_icon",
+                                        "description": "Returns an MCP image content block",
+                                        "inputSchema": { "type": "object" }
+                                    }
+                                ]
+                            }
+                        }),
+                        "tools/call" => {
+                            let name = rpc["params"]["name"].as_str().unwrap_or("");
+                            let args = &rpc["params"]["arguments"];
+                            let result = match name {
+                                "calc-sum" => {
+                                    let a = args["a"].as_f64().unwrap_or(0.0);
+                                    let b = args["b"].as_f64().unwrap_or(0.0);
+                                    serde_json::json!({
+                                        "content": [{ "type": "text", "text": format!("{}", a + b) }],
+                                        "isError": false,
+                                        "structuredContent": { "total": a + b }
+                                    })
+                                }
+                                "soft_fail" => serde_json::json!({
+                                    "content": [{ "type": "text", "text": "validation failed" }],
+                                    "isError": true
+                                }),
+                                "get_icon" => serde_json::json!({
+                                    "content": [{
+                                        "type": "image",
+                                        "data": TINY_PNG_B64,
+                                        "mimeType": "image/png"
+                                    }],
+                                    "isError": false
+                                }),
+                                _ => serde_json::json!({
+                                    "content": [{ "type": "text", "text": "unknown" }],
+                                    "isError": true
+                                }),
+                            };
+                            serde_json::json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": result
+                            })
+                        }
+                        _ => serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {}
+                        }),
+                    };
+
+                    let payload = serde_json::to_string(&resp_body).unwrap();
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nMcp-Session-Id: sess-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(payload.as_bytes()).await;
+                });
+            }
+        });
+
+        // Pick an unused local port for an offline upstream server.
+        let closed_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed_port = closed_listener.local_addr().unwrap().port();
+        drop(closed_listener);
+
+        let cfg_json = serde_json::json!({
+            "mcpServers": {
+                "demo": {
+                    "url": format!("http://{addr}/mcp"),
+                    "timeoutMs": 3000
+                },
+                "offline_srv": {
+                    "url": format!("http://127.0.0.1:{closed_port}/mcp"),
+                    "timeoutMs": 1000
+                }
+            }
+        });
+        let cfg = McpServersConfig::from_json_str(&cfg_json.to_string()).unwrap();
+        let registry = Arc::new(ToolRegistry::new(Some(cfg), ToolFilterPolicy::default()));
+
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("hello.txt"), "local-file-ok").unwrap();
+        let ctx = HostContext::new(dir.path().to_path_buf(), None).unwrap();
+
+        let res = execute(
+            ctx,
+            ExecuteRequest {
+                code: r#"
+const [localFile, sumByJs, sumByRaw, softFail, iconRes] = await Promise.all([
+  tools.read({ path: "hello.txt" }),
+  (tools as any).demo__calc_sum({ a: 19, b: 23 }),
+  (tools as any)["calc-sum"]({ a: 2, b: 3 }),
+  (tools as any).demo__soft_fail({}),
+  (tools as any).demo__get_icon({}),
+]);
+
+// Pass MCP image content block straight into P1 image() helper!
+image(iconRes.content[0]);
+
+// Offline upstream call must reject with catchable JS Error (not TypeError).
+let offlineCaught = "";
+try {
+  await (tools as any).offline_srv__ping({});
+} catch (e) {
+  offlineCaught = `${(e as Error).name}: ${(e as Error).message}`;
+}
+
+return {
+  localText: localFile.kind === "text" ? localFile.content : "",
+  sumByJs,
+  sumByRaw,
+  softFailIsError: softFail.isError,
+  softFailMsg: softFail.content[0].text,
+  offlineCaught,
+};
+"#
+                .to_string(),
+                explicit_timeout_ms: Some(10_000),
+                explicit_max_output_tokens: None,
+                ceilings: BudgetCeilings::default(),
+                cancel: None,
+                store: None,
+                registry: Some(Arc::clone(&registry)),
+            },
+        )
+        .await;
+
+        registry.shutdown().await;
+        server_task.abort();
+
+        assert!(res.ok, "error: {:?}", res.error);
+        // Must have an image block + a text return block.
+        assert!(res.blocks.iter().any(
+            |b| matches!(b, OutputBlock::Image { mime_type, .. } if mime_type == "image/png")
+        ));
+        let text_block = res
+            .blocks
+            .iter()
+            .find_map(|b| match b {
+                OutputBlock::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .expect("expected text return block");
+        let parsed: serde_json::Value = serde_json::from_str(text_block).unwrap();
+        assert_eq!(parsed["localText"], "local-file-ok");
+        assert_eq!(parsed["sumByJs"]["total"], 42.0);
+        assert_eq!(parsed["sumByRaw"]["total"], 5.0);
+        assert_eq!(parsed["softFailIsError"], true);
+        assert_eq!(parsed["softFailMsg"], "validation failed");
+        let offline_msg = parsed["offlineCaught"].as_str().unwrap();
+        assert!(offline_msg.starts_with("Error:"), "got: {offline_msg}");
+
+        // Call ledger should record canonical names (including for raw alias calls).
+        let call_names: Vec<&str> = res.calls.iter().map(|c| c.name.as_str()).collect();
+        assert!(call_names.contains(&"read"), "calls: {call_names:?}");
+        assert!(
+            call_names
+                .iter()
+                .filter(|&&n| n == "demo__calc_sum")
+                .count()
+                == 2,
+            "calls: {call_names:?}"
+        );
+        assert!(
+            res.calls
+                .iter()
+                .any(|c| c.name == "demo__soft_fail" && c.status == CallStatus::Error),
+            "calls: {:?}",
+            res.calls
+        );
     }
 }

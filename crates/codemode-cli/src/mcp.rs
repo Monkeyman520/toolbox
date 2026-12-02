@@ -12,7 +12,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufRea
 use tokio::sync::{mpsc, oneshot};
 
 use crate::cli::McpArgs;
-use crate::dts::CODEMODE_DTS;
+use crate::dts::DEFAULT_INLINE_BUDGET_TOKENS;
 use crate::host_tools::HostContext;
 use crate::options::{BudgetCeilings, parse_script_options};
 use crate::sandbox::{
@@ -20,10 +20,20 @@ use crate::sandbox::{
     format_image_save_note,
 };
 use crate::store::{StoreBackend, resolve_store_file};
+use crate::tool_registry::ToolRegistry;
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
 pub const DEFAULT_MAX_CONCURRENT: usize = 4;
 pub const MAX_CONCURRENT_ENV: &str = "CODEMODE_MAX_CONCURRENT";
+
+/// Resolves the `tools/list` inline token budget (`--inline-budget` > `3000`).
+pub fn resolve_inline_budget(cli_flag: Option<usize>) -> Result<usize> {
+    match cli_flag {
+        Some(0) => Err(anyhow!("--inline-budget must be >= 1")),
+        Some(n) => Ok(n),
+        None => Ok(DEFAULT_INLINE_BUDGET_TOKENS),
+    }
+}
 
 /// Resolves the effective concurrency slot limit (`--max-concurrent` > `CODEMODE_MAX_CONCURRENT` > `4`).
 pub fn resolve_max_concurrent(cli_flag: Option<usize>) -> Result<usize> {
@@ -201,6 +211,8 @@ pub struct McpServerConfig {
     pub log_file: Option<PathBuf>,
     pub store: Arc<StoreBackend>,
     pub limiter: Arc<FifoConcurrencyLimiter>,
+    pub registry: Arc<ToolRegistry>,
+    pub inline_budget: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -271,6 +283,9 @@ pub async fn run_stdio(args: McpArgs) -> Result<()> {
     let store = StoreBackend::open(store_path)?;
     let max_concurrent = resolve_max_concurrent(args.max_concurrent)?;
     let limiter = FifoConcurrencyLimiter::new(max_concurrent);
+    let inline_budget = resolve_inline_budget(args.inline_budget)?;
+    let registry =
+        crate::build_tool_registry(args.mcp_config, args.no_builtin_tools, &args.allow_tools)?;
 
     let config = Arc::new(McpServerConfig {
         host_ctx,
@@ -278,6 +293,8 @@ pub async fn run_stdio(args: McpArgs) -> Result<()> {
         log_file: args.log_file,
         store,
         limiter,
+        registry,
+        inline_budget,
     });
 
     log_diag(&config, "codemode mcp stdio server starting");
@@ -363,7 +380,13 @@ where
                 let _ = out_tx.send(ok_response(id, json!({})));
             }
             "tools/list" => {
-                let _ = out_tx.send(handle_tools_list(id));
+                let task_cfg = Arc::clone(&config);
+                let task_tx = out_tx.clone();
+                let handle = tokio::spawn(async move {
+                    let resp = handle_tools_list(&task_cfg, id).await;
+                    let _ = task_tx.send(resp);
+                });
+                active_tasks.push(handle);
             }
             "tools/call" => {
                 let key = canonical_request_id(&id);
@@ -432,6 +455,7 @@ where
     for handle in active_tasks {
         let _ = handle.await;
     }
+    config.registry.shutdown().await;
 
     drop(out_tx);
     let _ = writer_handle.await;
@@ -501,7 +525,7 @@ pub async fn handle_raw_message(config: &McpServerConfig, raw: &str) -> Option<V
     let resp = match req.method.as_str() {
         "initialize" => handle_initialize(id, &req.params),
         "ping" => ok_response(id, json!({})),
-        "tools/list" => handle_tools_list(id),
+        "tools/list" => handle_tools_list(config, id).await,
         "tools/call" => {
             let ticket = config.limiter.enqueue();
             handle_tools_call_with_cancel(config, id, req.params, None, ticket).await
@@ -536,10 +560,17 @@ fn handle_initialize(id: Value, params: &Value) -> Value {
     )
 }
 
-fn handle_tools_list(id: Value) -> Value {
-    let description = format!(
-        "Execute a JavaScript or TypeScript script inside an isolated per-call QuickJS sandbox with Pi-style local tools (`tools.read`, `tools.write`, `tools.edit`, `tools.bash`), synchronous cross-call KV state (`store`, `load`), and output/control helpers (`text`, `image`, `exit`). Batch parallel reads, filtering, edits, and command checks in one call so intermediate payloads never bloat LLM context.\n\n```ts\n{CODEMODE_DTS}```"
-    );
+async fn handle_tools_list(config: &McpServerConfig, id: Value) -> Value {
+    let snap = config.registry.snapshot().await;
+    let rendered = snap.render_tools_list_dts(config.inline_budget);
+    let preamble = if snap.include_builtin_types && config.registry.has_upstreams() {
+        "Execute a JavaScript or TypeScript script inside an isolated per-call QuickJS sandbox with Pi-style local tools (`tools.read`, `tools.write`, `tools.edit`, `tools.bash`), aggregated upstream MCP server tools (`tools.<ns>__<tool>`), in-sandbox runtime discovery (`ALL_TOOLS`, `searchTools`, `describeTool`, `describeNamespace`), synchronous cross-call KV state (`store`, `load`), and output/control helpers (`text`, `image`, `exit`). Batch parallel reads, filtering, edits, and upstream MCP calls in one script so intermediate payloads and upstream schemas never bloat LLM context."
+    } else if !snap.include_builtin_types {
+        "Execute a JavaScript or TypeScript script inside an isolated per-call QuickJS sandbox orchestrating aggregated upstream MCP server tools (`tools.<ns>__<tool>`), in-sandbox runtime discovery (`ALL_TOOLS`, `searchTools`, `describeTool`, `describeNamespace`), synchronous cross-call KV state (`store`, `load`), and output/control helpers (`text`, `image`, `exit`). Batch parallel upstream MCP calls and in-memory filtering in one script so intermediate payloads and upstream schemas never bloat LLM context."
+    } else {
+        "Execute a JavaScript or TypeScript script inside an isolated per-call QuickJS sandbox with Pi-style local tools (`tools.read`, `tools.write`, `tools.edit`, `tools.bash`), in-sandbox runtime discovery (`ALL_TOOLS`, `searchTools`, `describeTool`, `describeNamespace`), synchronous cross-call KV state (`store`, `load`), and output/control helpers (`text`, `image`, `exit`). Batch parallel reads, filtering, edits, and command checks in one call so intermediate payloads never bloat LLM context."
+    };
+    let description = format!("{preamble}\n\n```ts\n{}```", rendered.dts);
 
     ok_response(
         id,
@@ -692,6 +723,7 @@ async fn handle_tools_call_with_cancel(
             ceilings: config.ceilings,
             cancel,
             store: Some(Arc::clone(&config.store)),
+            registry: Some(Arc::clone(&config.registry)),
         },
     )
     .await;
@@ -793,6 +825,8 @@ mod tests {
             log_file: None,
             store: StoreBackend::in_memory(),
             limiter: FifoConcurrencyLimiter::new(DEFAULT_MAX_CONCURRENT),
+            registry: Arc::new(ToolRegistry::builtin_only()),
+            inline_budget: DEFAULT_INLINE_BUDGET_TOKENS,
         }
     }
 

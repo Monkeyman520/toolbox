@@ -1,4 +1,5 @@
 pub mod cli;
+pub mod declarations;
 pub mod dts;
 pub mod hook;
 pub mod host_tools;
@@ -8,7 +9,10 @@ pub mod options;
 pub mod sandbox;
 pub mod shell;
 pub mod store;
+pub mod tool_registry;
+pub mod tool_search;
 pub mod transpile;
+pub mod upstream_mcp;
 
 use std::fs;
 use std::io::{self, Read};
@@ -23,6 +27,8 @@ use crate::sandbox::{
     ExecuteRequest, OutputBlock, format_execution_result, format_image_save_note,
 };
 use crate::store::{StoreBackend, resolve_store_file};
+use crate::tool_registry::{ToolFilterPolicy, ToolRegistry};
+use crate::upstream_mcp::{McpServersConfig, resolve_mcp_config_path};
 
 pub async fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
@@ -65,6 +71,21 @@ pub fn build_host_context(
     Ok(HostContext::new(effective_cwd, effective_root)?)
 }
 
+/// Constructs the session [`ToolRegistry`] from CLI flags and environment configuration without
+/// blocking on upstream MCP connections.
+pub fn build_tool_registry(
+    mcp_config: Option<std::path::PathBuf>,
+    no_builtin_tools: bool,
+    allow_tools: &[String],
+) -> Result<std::sync::Arc<ToolRegistry>> {
+    let config = match resolve_mcp_config_path(mcp_config) {
+        Some(path) => Some(McpServersConfig::load_from_path(&path)?),
+        None => None,
+    };
+    let policy = ToolFilterPolicy::from_cli(no_builtin_tools, allow_tools);
+    Ok(std::sync::Arc::new(ToolRegistry::new(config, policy)))
+}
+
 async fn run_exec(args: ExecArgs) -> Result<ExitCode> {
     let code = if let Some(inline) = args.code {
         inline
@@ -82,6 +103,7 @@ async fn run_exec(args: ExecArgs) -> Result<ExitCode> {
     let host_ctx = build_host_context(args.cwd, args.root, args.restrict_root)?;
     let store_path = resolve_store_file(args.store_file);
     let store = StoreBackend::open(store_path)?;
+    let registry = build_tool_registry(args.mcp_config, args.no_builtin_tools, &args.allow_tools)?;
     let ceilings = BudgetCeilings::default();
     let result = sandbox::execute(
         host_ctx,
@@ -92,9 +114,11 @@ async fn run_exec(args: ExecArgs) -> Result<ExitCode> {
             ceilings,
             cancel: None,
             store: Some(store),
+            registry: Some(std::sync::Arc::clone(&registry)),
         },
     )
     .await;
+    registry.shutdown().await;
 
     if args.json {
         println!("{}", serde_json::to_string_pretty(&result)?);

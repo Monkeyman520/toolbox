@@ -60,6 +60,18 @@ pub struct ExecArgs {
     #[arg(long)]
     pub store_file: Option<PathBuf>,
 
+    /// Optional path to an `mcpServers` JSON config file for upstream MCP tools (overrides CODEMODE_MCP_CONFIG)
+    #[arg(long)]
+    pub mcp_config: Option<PathBuf>,
+
+    /// Disable built-in local tools (`read`, `write`, `edit`, `bash`) for pure-MCP orchestration mode
+    #[arg(long, default_value_t = false)]
+    pub no_builtin_tools: bool,
+
+    /// Whitelist of exposed tools (repeatable or comma-separated exact names or `<ns>__*` prefixes)
+    #[arg(long = "allow-tools")]
+    pub allow_tools: Vec<String>,
+
     /// Print execution result as structured JSON
     #[arg(long, default_value_t = false)]
     pub json: bool,
@@ -98,6 +110,22 @@ pub struct McpArgs {
     /// Maximum concurrent script executions (overrides CODEMODE_MAX_CONCURRENT, default: 4)
     #[arg(long)]
     pub max_concurrent: Option<usize>,
+
+    /// Optional path to an `mcpServers` JSON config file for upstream MCP tools (overrides CODEMODE_MCP_CONFIG)
+    #[arg(long)]
+    pub mcp_config: Option<PathBuf>,
+
+    /// Disable built-in local tools (`read`, `write`, `edit`, `bash`) for pure-MCP orchestration mode
+    #[arg(long, default_value_t = false)]
+    pub no_builtin_tools: bool,
+
+    /// Whitelist of exposed tools (repeatable or comma-separated exact names or `<ns>__*` prefixes)
+    #[arg(long = "allow-tools")]
+    pub allow_tools: Vec<String>,
+
+    /// Estimated token budget for inlining tool declarations in `tools/list` (default: 3000)
+    #[arg(long)]
+    pub inline_budget: Option<usize>,
 }
 
 #[derive(Debug, Clone, Args)]
