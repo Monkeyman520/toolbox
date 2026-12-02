@@ -23,3 +23,11 @@
 - **Relationships:**
   - belongs to `toolbox`
   - communicates with AntigravityPlugin
+
+### HybridReleaseDistribution
+- **Definition:** The `toolbox` release and installation architecture combining suite-wide `v<X.Y.Z>` releases (publishing one flat `toolbox-v<suite>-<target>` bundle per platform with `make_latest: true` for zero-config `mise` installation) with independent per-tool `<tool>-v<X.Y.Z>` releases (`fsm-v*`, `codemode-v*`, `hashline-v*`, forced `make_latest: false`), local `cargo install --path` scripts, and `mise`-aware shim-stable binary path binding (`--binary-mode`) for installed agent plugins.
+- **Synonyms:** Scheme C Release, Hybrid Release Tags
+- **Relationships:**
+  - belongs to `toolbox`
+  - references AntigravityPlugin
+
