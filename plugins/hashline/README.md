@@ -24,7 +24,14 @@ hashline install --host antigravity --scope workspace
 
 # Enable strict PreToolUse hook immediately
 hashline install --host antigravity --scope global --strict-hook
+
+# Control binary path resolution (`auto` | `shim` | `command` | `exact`; `--binary <path>` overrides)
+hashline install --host antigravity --scope global --binary-mode auto
 ```
+
+### `mise` Upgrade Resilience
+
+When `hashline` is installed via `mise` (`github:Monkeyman520/toolbox`), default `--binary-mode auto` detects `$MISE_DATA_DIR/installs/...` and writes the stable `mise` shim path into `mcp_config.json`, `hooks.json`, and multi-host MCP configs. Routine code updates apply automatically after `mise upgrade`. If a release updates embedded plugin templates (`SKILL.md`, `AGENTS.md`, `agents/hashline.md`, `hooks.json`), re-run `hashline install` (or hook it into `mise` `postinstall`) to refresh them.
 
 Uninstall cleanly:
 

@@ -25,7 +25,14 @@ codemode install --scope workspace
 
 # Enable the strict PreToolUse hook immediately
 codemode install --scope global --strict-hook
+
+# Control binary path resolution (`auto` | `shim` | `command` | `exact`; `--binary <path>` overrides)
+codemode install --scope global --binary-mode auto
 ```
+
+### `mise` Upgrade Resilience
+
+When `codemode` is installed via `mise` (`github:Monkeyman520/toolbox`), default `--binary-mode auto` detects `$MISE_DATA_DIR/installs/...` and writes the stable `mise` shim path into `mcp_config.json` and `hooks.json`. Routine code updates apply automatically after `mise upgrade`. If a release updates embedded plugin templates (`SKILL.md`, `AGENTS.md`, `agents/codemode.md`, `hooks.json`), re-run `codemode install` (or hook it into `mise` `postinstall`) to refresh them.
 
 Uninstall cleanly:
 

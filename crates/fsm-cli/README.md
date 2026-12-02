@@ -2,6 +2,35 @@
 
 **File Split & Merge CLI** (`fsm-cli`) is a cross-platform, single-binary Rust utility for splitting, verifying, and fault-tolerantly merging large files (tens to hundreds of gigabytes) with bounded memory (`8 MiB` fixed streaming buffers) and hardware-accelerated SHA-256 / CRC32 checks.
 
+## Installation
+
+### Via `mise`
+
+```bash
+# Suite bundle (installs fsm-cli, codemode, and hashline)
+mise use -g github:Monkeyman520/toolbox@latest
+```
+
+Or pin `fsm-cli` independently in `mise.toml`:
+
+```toml
+[tool_alias]
+fsm-cli = "github:Monkeyman520/toolbox"
+
+[tools]
+fsm-cli = { version = "0.1.0", version_prefix = "fsm-v" }
+```
+
+### Local Source Install (`cargo install --path`)
+
+```bash
+# Linux / macOS
+./scripts/install.sh --package fsm-cli --install-dir "$HOME/.local"
+
+# Windows PowerShell
+./scripts/install.ps1 -Package fsm-cli -InstallDir D:\tools\toolbox
+```
+
 ## Features
 
 - **Dual chunk formats:**

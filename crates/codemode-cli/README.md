@@ -2,6 +2,35 @@
 
 Standalone, zero-runtime-dependency Pi-style CodeMode CLI, embedded QuickJS + TypeScript sandbox, Antigravity Stdio MCP server, and `PreToolUse` hook filter.
 
+## Installation
+
+### Via `mise`
+
+```bash
+# Suite bundle (installs fsm-cli, codemode, and hashline)
+mise use -g github:Monkeyman520/toolbox@latest
+```
+
+Or track `codemode` independently in `mise.toml`:
+
+```toml
+[tool_alias]
+codemode = "github:Monkeyman520/toolbox"
+
+[tools]
+codemode = { version = "latest", version_prefix = "codemode-v" }
+```
+
+### Local Source Install (`cargo install --path`)
+
+```bash
+# Linux / macOS
+./scripts/install.sh --package codemode-cli --install-dir "$HOME/.local" --setup-plugin
+
+# Windows PowerShell
+./scripts/install.ps1 -Package codemode-cli -InstallDir D:\tools\toolbox -SetupPlugin
+```
+
 ## Subcommands
 
 ```bash
@@ -18,7 +47,9 @@ codemode mcp --cwd .
 codemode hook pre-tool-use
 
 # Install / uninstall the native Antigravity plugin bundle
+# `--binary-mode auto` (default) binds to stable `mise` shims when installed via `mise`
 codemode install --scope global
+codemode install --scope global --binary-mode shim
 codemode install --scope workspace --strict-hook
 codemode uninstall --scope global
 ```

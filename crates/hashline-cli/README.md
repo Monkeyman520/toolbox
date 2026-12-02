@@ -9,6 +9,35 @@ Standalone, zero-runtime-dependency Rust CLI, standard MCP Stdio server, and mul
 - **Zero external runtime dependencies:** Compiles SQLite (`rusqlite` bundled), ripgrep core (`grep-regex`, `grep-searcher`, `ignore`), native `tree-sitter` grammars (JS, TS, TSX, Python, Go, Rust, Java, PHP, C, C++), and built-in structural outliners for Markdown, JSON, YAML, and TOML directly into a single native binary.
 - **Optional unanchored read-only mode (`anchors: false`):** Pass `anchors: false` (MCP) / `--no-anchors` (CLI) or set `defaultAnchors=false` in `config.json` (per-call argument takes priority) to read raw text or `<line>: <content>` outlines without 6-byte `anchor│` prefixes or session anchor quota consumption—ideal for `codemode` bash pipelines and pure read-only analysis.
 
+## Installation
+
+### Via `mise`
+
+```bash
+# Suite bundle (installs fsm-cli, codemode, and hashline)
+mise use -g github:Monkeyman520/toolbox@latest
+```
+
+Or track `hashline` independently in `mise.toml`:
+
+```toml
+[tool_alias]
+hashline = "github:Monkeyman520/toolbox"
+
+[tools]
+hashline = { version = "latest", version_prefix = "hashline-v" }
+```
+
+### Local Source Install (`cargo install --path`)
+
+```bash
+# Linux / macOS
+./scripts/install.sh --package hashline-cli --install-dir "$HOME/.local" --setup-plugin
+
+# Windows PowerShell
+./scripts/install.ps1 -Package hashline-cli -InstallDir D:\tools\toolbox -SetupPlugin
+```
+
 ## CLI Quickstart
 
 ```bash
@@ -47,8 +76,11 @@ hashline install --host cursor --scope workspace        # .cursor/mcp.json
 hashline install --host gemini-cli --scope global       # ~/.gemini/settings.json
 hashline install --host opencode --scope workspace      # opencode.json
 
+# Control how binary paths are written (`auto` binds `mise` shims, `shim` requires shim, `command` writes `hashline`, `exact` writes current_exe)
+hashline install --host antigravity --scope global --binary-mode auto
+
 # Print copy-paste snippets for Windsurf, Cline, Roo Code, Zed, VS Code Copilot, etc.
-hashline print-config --host generic
+hashline print-config --host generic --binary-mode auto
 ```
 
 ## State & Configuration
