@@ -4,14 +4,181 @@ on:
   push:
     tags:
       - "v*"
+      - "fsm-v*"
+      - "codemode-v*"
+      - "hashline-v*"
   workflow_dispatch:
+    inputs:
+      packages:
+        description: "Packages to build (all, fsm-cli, codemode-cli, hashline-cli, or comma-separated subset)"
+        required: false
+        default: "all"
+        type: string
+      bundle:
+        description: "Package flat toolbox bundle (requires all 3 packages)"
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
 
 jobs:
+  prepare:
+    name: Prepare & Validate Release
+    runs-on: ubuntu-latest
+    outputs:
+      mode: ${{ steps.route.outputs.mode }}
+      is_tag: ${{ steps.route.outputs.is_tag }}
+      packages: ${{ steps.route.outputs.packages }}
+      bundle: ${{ steps.route.outputs.bundle }}
+      bundle_only: ${{ steps.route.outputs.bundle_only }}
+      prerelease: ${{ steps.route.outputs.prerelease }}
+      make_latest: ${{ steps.route.outputs.make_latest }}
+      version: ${{ steps.route.outputs.version }}
+      tool_name: ${{ steps.route.outputs.tool_name }}
+      version_prefix: ${{ steps.route.outputs.version_prefix }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Route trigger and verify Cargo.toml version
+        id: route
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_PACKAGES: ${{ inputs.packages }}
+          INPUT_BUNDLE: ${{ inputs.bundle }}
+        run: |
+          set -euo pipefail
+
+          read_cargo_section_version() {
+            local manifest="$1"
+            local section="$2"
+            local ver
+            ver="$(awk -v sec="[$section]" '
+              /^[[:space:]]*\[.*\][[:space:]]*$/ {
+                line = $0
+                gsub(/^[[:space:]]+|[[:space:]]+$/, "", line)
+                in_sec = (line == sec)
+                next
+              }
+              in_sec && /^[[:space:]]*version[[:space:]]*=/ {
+                split($0, a, "\"")
+                print a[2]
+                exit
+              }
+            ' "$manifest")"
+            if [[ -z "$ver" ]]; then
+              echo "::error::Could not determine version in [${section}] of ${manifest}"
+              exit 1
+            fi
+            printf '%s' "$ver"
+          }
+
+          emit() {
+            printf '%s=%s\n' "$1" "$2" >> "$GITHUB_OUTPUT"
+          }
+
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            pkgs="${INPUT_PACKAGES:-all}"
+            bundle_flag="${INPUT_BUNDLE:-true}"
+            emit mode "dispatch"
+            emit is_tag "false"
+            emit packages "$pkgs"
+            emit bundle "$bundle_flag"
+            emit bundle_only "false"
+            emit prerelease "false"
+            emit make_latest "false"
+            emit version ""
+            emit tool_name ""
+            emit version_prefix ""
+            echo "Dispatch dry-run: packages=${pkgs}, bundle=${bundle_flag}"
+            exit 0
+          fi
+
+          semver_re='[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?'
+          mode=""
+          packages=""
+          bundle="false"
+          bundle_only="false"
+          version=""
+          tool_name=""
+          version_prefix=""
+          manifest=""
+          section=""
+
+          if [[ "$REF_NAME" =~ ^v(${semver_re})$ ]]; then
+            mode="suite"
+            packages="all"
+            bundle="true"
+            bundle_only="true"
+            version="${BASH_REMATCH[1]}"
+            tool_name="toolbox"
+            version_prefix="v"
+            manifest="Cargo.toml"
+            section="workspace.package"
+          elif [[ "$REF_NAME" =~ ^fsm-v(${semver_re})$ ]]; then
+            mode="single"
+            packages="fsm-cli"
+            version="${BASH_REMATCH[1]}"
+            tool_name="fsm-cli"
+            version_prefix="fsm-v"
+            manifest="crates/fsm-cli/Cargo.toml"
+            section="package"
+          elif [[ "$REF_NAME" =~ ^codemode-v(${semver_re})$ ]]; then
+            mode="single"
+            packages="codemode-cli"
+            version="${BASH_REMATCH[1]}"
+            tool_name="codemode"
+            version_prefix="codemode-v"
+            manifest="crates/codemode-cli/Cargo.toml"
+            section="package"
+          elif [[ "$REF_NAME" =~ ^hashline-v(${semver_re})$ ]]; then
+            mode="single"
+            packages="hashline-cli"
+            version="${BASH_REMATCH[1]}"
+            tool_name="hashline"
+            version_prefix="hashline-v"
+            manifest="crates/hashline-cli/Cargo.toml"
+            section="package"
+          else
+            echo "::error::Unsupported release tag '${REF_NAME}'. Expected v<X.Y.Z>, fsm-v<X.Y.Z>, codemode-v<X.Y.Z>, or hashline-v<X.Y.Z>."
+            exit 1
+          fi
+
+          manifest_version="$(read_cargo_section_version "$manifest" "$section")"
+          if [[ "$manifest_version" != "$version" ]]; then
+            echo "::error::Tag version mismatch for '${REF_NAME}': tag specifies '${version}', but [${section}].version in ${manifest} is '${manifest_version}'."
+            exit 1
+          fi
+
+          prerelease="false"
+          if [[ "$version" == *-* ]]; then
+            prerelease="true"
+          fi
+
+          make_latest="false"
+          if [[ "$mode" == "suite" && "$prerelease" == "false" ]]; then
+            make_latest="true"
+          fi
+
+          emit mode "$mode"
+          emit is_tag "true"
+          emit packages "$packages"
+          emit bundle "$bundle"
+          emit bundle_only "$bundle_only"
+          emit prerelease "$prerelease"
+          emit make_latest "$make_latest"
+          emit version "$version"
+          emit tool_name "$tool_name"
+          emit version_prefix "$version_prefix"
+
+          echo "Validated tag ${REF_NAME}: mode=${mode}, packages=${packages}, bundle_only=${bundle_only}, version=${version}, prerelease=${prerelease}, make_latest=${make_latest}"
+
   build:
     name: Build ${{ matrix.target }}
+    needs: prepare
     strategy:
       fail-fast: false
       matrix:
@@ -54,22 +221,54 @@ jobs:
 
       - name: Build and package (Unix)
         if: runner.os != 'Windows'
-        run: bash ./scripts/build.sh --package all --target "${{ matrix.target }}"
+        shell: bash
+        env:
+          BUILD_PACKAGES: ${{ needs.prepare.outputs.packages }}
+          BUILD_BUNDLE: ${{ needs.prepare.outputs.bundle }}
+          BUILD_BUNDLE_ONLY: ${{ needs.prepare.outputs.bundle_only }}
+          BUILD_TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          args=(--package "$BUILD_PACKAGES" --target "$BUILD_TARGET")
+          if [[ "$BUILD_BUNDLE_ONLY" == "true" ]]; then
+            args+=(--bundle-only)
+          elif [[ "$BUILD_BUNDLE" == "true" ]]; then
+            args+=(--bundle)
+          fi
+          bash ./scripts/build.sh "${args[@]}"
 
       - name: Build and package (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
-        run: ./scripts/build.ps1 -Package all -Target "${{ matrix.target }}"
+        env:
+          BUILD_PACKAGES: ${{ needs.prepare.outputs.packages }}
+          BUILD_BUNDLE: ${{ needs.prepare.outputs.bundle }}
+          BUILD_BUNDLE_ONLY: ${{ needs.prepare.outputs.bundle_only }}
+          BUILD_TARGET: ${{ matrix.target }}
+        run: |
+          $pkgList = @($env:BUILD_PACKAGES -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
+          $params = @{
+            Package = $pkgList
+            Target  = $env:BUILD_TARGET
+          }
+          if ($env:BUILD_BUNDLE_ONLY -eq "true") {
+            $params.BundleOnly = $true
+          } elseif ($env:BUILD_BUNDLE -eq "true") {
+            $params.Bundle = $true
+          }
+          & ./scripts/build.ps1 @params
 
       - uses: actions/upload-artifact@v4
         with:
           name: toolbox-${{ matrix.target }}
-          path: dist/*
+          path: |
+            dist/*
+            !dist/SHA256SUMS.txt
 
   publish:
     name: Publish GitHub Release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [prepare, build]
+    if: needs.prepare.outputs.is_tag == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -77,8 +276,62 @@ jobs:
           path: artifacts
           merge-multiple: true
 
+      - name: Generate unified SHA256SUMS.txt and release notes
+        shell: bash
+        env:
+          RELEASE_MODE: ${{ needs.prepare.outputs.mode }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          TOOL_NAME: ${{ needs.prepare.outputs.tool_name }}
+          VERSION_PREFIX: ${{ needs.prepare.outputs.version_prefix }}
+          REPO_SLUG: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          shopt -s nullglob
+          sha_files=(artifacts/*.sha256)
+          shopt -u nullglob
+          if [[ ${#sha_files[@]} -eq 0 ]]; then
+            echo "::error::No .sha256 files found in downloaded artifacts"
+            exit 1
+          fi
+          cat "${sha_files[@]}" | LC_ALL=C sort -k2 > artifacts/SHA256SUMS.txt
+
+          if [[ "$RELEASE_MODE" == "suite" ]]; then
+            cat > release_notes.md <<EOF
+          ## Install / Upgrade via \`mise\` (Suite Bundle)
+
+          \`\`\`bash
+          # Install or update all 3 tools (fsm-cli, codemode, hashline)
+          mise use -g github:${REPO_SLUG}@${RELEASE_VERSION}
+
+          # Track latest stable suite release
+          mise use -g github:${REPO_SLUG}@latest
+          mise upgrade github:${REPO_SLUG}
+          \`\`\`
+
+          After upgrading, routine fixes apply automatically through \`mise\` shims. Re-run \`codemode install\` / \`hashline install\` if embedded plugin templates changed.
+          EOF
+          else
+            cat > release_notes.md <<EOF
+          ## Install / Upgrade \`${TOOL_NAME}\` via \`mise\`
+
+          \`\`\`toml
+          [tool_alias]
+          ${TOOL_NAME} = "github:${REPO_SLUG}"
+
+          [tools]
+          ${TOOL_NAME} = { version = "${RELEASE_VERSION}", version_prefix = "${VERSION_PREFIX}" }
+          \`\`\`
+
+          Or track the latest \`${VERSION_PREFIX}*\` releases by setting \`version = "latest"\` and running \`mise upgrade ${TOOL_NAME}\`.
+          EOF
+          fi
+
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
           files: artifacts/*
+          prerelease: ${{ needs.prepare.outputs.prerelease == 'true' }}
+          make_latest: ${{ needs.prepare.outputs.make_latest }}
+          body_path: release_notes.md
           generate_release_notes: true
